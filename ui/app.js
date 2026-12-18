@@ -11,7 +11,7 @@
   const DEFAULT_DECKS = [
     { id: "cet6-core", name: "CET-6 六级核心必考 1000 词", subtitle: "50组完整版 · 含真题搭配与亮点词 ★", icon: "🎓", category: "vocab" },
     { id: "cet4-core", name: "CET-4 四级高频核心词库", subtitle: "27组共 528 词 · 夯实四级词汇基础", icon: "📘", category: "vocab" },
-    { id: "tech-notes", name: "嵌入式 Linux & C语言 & 架构卡", subtitle: "记命令、记指针考点、记Rust/运维规则", icon: "⚡", category: "tech" },
+    { id: "tech-notes", name: "嵌入式 Linux & C语言 & 架构卡", subtitle: "记命令、记指针考点、记Rust/系统架构", icon: "⚡", category: "tech" },
     { id: "quick-jot-deck", name: "随手记 · 生词与灵感收件箱", subtitle: "大屏角落气泡窗随手录入的词条与笔记", icon: "🫧", category: "custom" }
   ];
 
@@ -28,7 +28,8 @@
       quick_jots: initialJots,
       daily_reviewed_count: 0,
       streak_days: 1,
-      last_study_date: new Date().toISOString().slice(0, 10)
+      last_study_date: new Date().toISOString().slice(0, 10),
+      obsidian_vault_path: null
     };
   }
 
@@ -648,6 +649,180 @@
       renderAll();
     });
 
+    // Obsidian 词库目录设置与同步模态框
+    const settingsModal = document.getElementById("settingsModal");
+    const vaultInput = document.getElementById("obsidianVaultInput");
+    const vaultStatusEl = document.getElementById("vaultSettingsStatus");
+    const folderPicker = document.getElementById("vaultFolderPicker");
+
+    function updateVaultSettingsStatus(customMsg, isError = false) {
+      if (!vaultStatusEl) return;
+      if (customMsg) {
+        vaultStatusEl.style.color = isError ? "var(--accent-rose)" : "var(--accent-emerald)";
+        vaultStatusEl.textContent = customMsg;
+        return;
+      }
+      vaultStatusEl.style.color = "var(--text-secondary)";
+      vaultStatusEl.textContent = appState.obsidian_vault_path
+        ? `当前已绑定目录：${appState.obsidian_vault_path}`
+        : "当前状态：未配置外部目录（使用内置词库）";
+    }
+
+    function parseObsidianMarkdownText(content, deckId, defaultTag) {
+      const cards = [];
+      let currentGroup = "第1组";
+      let inVocabGroups = false;
+      let index = 0;
+
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.startsWith("## 第") && line.includes("组")) {
+          currentGroup = line.replace(/^#+/, "").trim();
+          inVocabGroups = true;
+          continue;
+        }
+        if (line.startsWith("# 一、") || line.startsWith("### 📋")) {
+          break;
+        }
+        if (!inVocabGroups || !line.startsWith("|")) continue;
+
+        const cols = line.replace(/^\|+|\|+$/g, "").split("|").map(c => c.trim());
+        if (cols.length < 3) continue;
+        const [rawWord, meaning, pos] = cols;
+        if (rawWord === "单词/短语" || rawWord.startsWith(":") || rawWord.startsWith("-")) continue;
+
+        const starred = rawWord.includes("★");
+        const cleanWord = rawWord.replace(/★/g, "").trim();
+        if (!cleanWord) continue;
+
+        index += 1;
+        cards.push({
+          id: `${deckId}-${index}`,
+          deck_id: deckId,
+          group_name: currentGroup,
+          kind: "vocab",
+          front: cleanWord,
+          back: meaning,
+          pos,
+          tags: [defaultTag, currentGroup],
+          starred,
+          status: "new",
+          interval: 0,
+          ease_factor: 2.5,
+          repetitions: 0
+        });
+      }
+      return cards;
+    }
+
+    function mergeSyncedDeckCards(freshCards) {
+      const hasCet6 = freshCards.some(c => c.deck_id === "cet6-core");
+      const hasCet4 = freshCards.some(c => c.deck_id === "cet4-core");
+      if (!hasCet6 && !hasCet4) return 0;
+
+      appState.cards = appState.cards.filter(c => {
+        if (hasCet6 && c.deck_id === "cet6-core") return false;
+        if (hasCet4 && c.deck_id === "cet4-core") return false;
+        return true;
+      });
+      const toMerge = freshCards.filter(c => c.deck_id === "cet6-core" || c.deck_id === "cet4-core");
+      appState.cards.push(...toMerge);
+      return toMerge.length;
+    }
+
+    document.getElementById("openSettingsModalBtn").addEventListener("click", () => {
+      vaultInput.value = appState.obsidian_vault_path || "";
+      updateVaultSettingsStatus();
+      settingsModal.classList.add("show");
+    });
+    document.getElementById("closeSettingsModalBtn").addEventListener("click", () => settingsModal.classList.remove("show"));
+    document.getElementById("pickVaultFolderBtn").addEventListener("click", () => folderPicker.click());
+
+    folderPicker.addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      const firstRel = files[0].webkitRelativePath || files[0].name;
+      const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : firstRel;
+      if (!vaultInput.value.trim()) {
+        vaultInput.value = folderName;
+      }
+
+      const cet6File = files.find(f => f.name === "六级单词.md");
+      const cet4File = files.find(f => f.name === "四级单词.md");
+      if (!cet6File && !cet4File) {
+        updateVaultSettingsStatus(`所选文件夹「${folderName}」中未找到《六级单词.md》或《四级单词.md》`, true);
+        return;
+      }
+
+      const parsed = [];
+      if (cet6File) {
+        parsed.push(...parseObsidianMarkdownText(await cet6File.text(), "cet6-core", "CET6"));
+      }
+      if (cet4File) {
+        parsed.push(...parseObsidianMarkdownText(await cet4File.text(), "cet4-core", "CET4"));
+      }
+      const mergedCount = mergeSyncedDeckCards(parsed);
+      appState.obsidian_vault_path = vaultInput.value.trim() || folderName;
+      saveAppState(appState);
+      populateGroupSelect();
+      renderAll();
+      updateVaultSettingsStatus(`✅ 已从「${folderName}」导入 ${mergedCount} 张词卡`);
+      folderPicker.value = "";
+    });
+
+    document.getElementById("saveVaultPathBtn").addEventListener("click", async () => {
+      const dir = vaultInput.value.trim();
+      if (!dir) {
+        updateVaultSettingsStatus("请先输入有效的本地 Obsidian 词库文件夹路径", true);
+        return;
+      }
+      if (isTauri) {
+        try {
+          const next = await window.__TAURI__.core.invoke("set_obsidian_vault_path", { vaultDir: dir });
+          appState.obsidian_vault_path = next.obsidian_vault_path || dir;
+          saveAppState(appState);
+          updateVaultSettingsStatus(`✅ 已保存目录：${appState.obsidian_vault_path}`);
+        } catch (err) {
+          updateVaultSettingsStatus(`❌ 保存失败：${err}`, true);
+        }
+      } else {
+        appState.obsidian_vault_path = dir;
+        saveAppState(appState);
+        updateVaultSettingsStatus(`✅ 已记录目录：${dir}（浏览器模式请使用「📂 选择文件夹」导入本地文件）`);
+      }
+    });
+
+    document.getElementById("syncVaultBtn").addEventListener("click", async () => {
+      const dir = vaultInput.value.trim();
+      if (isTauri) {
+        try {
+          const next = await window.__TAURI__.core.invoke("sync_obsidian_vault", {
+            vaultDir: dir ? dir : null
+          });
+          const syncedCount = mergeSyncedDeckCards(next.cards || []);
+          appState.obsidian_vault_path = next.obsidian_vault_path || dir || appState.obsidian_vault_path;
+          vaultInput.value = appState.obsidian_vault_path || "";
+          saveAppState(appState);
+          populateGroupSelect();
+          renderAll();
+          updateVaultSettingsStatus(`✅ 同步成功：已更新 ${syncedCount} 张词卡（目录：${appState.obsidian_vault_path}）`);
+        } catch (err) {
+          updateVaultSettingsStatus(`❌ ${err}`, true);
+        }
+      } else {
+        folderPicker.click();
+      }
+    });
+
+    if (isTauri) {
+      window.__TAURI__.core.invoke("get_app_state").then((rustState) => {
+        if (rustState && rustState.obsidian_vault_path && !appState.obsidian_vault_path) {
+          appState.obsidian_vault_path = rustState.obsidian_vault_path;
+          saveAppState(appState, false);
+        }
+      }).catch(() => {});
+    }
+
     // 全局键盘流快捷键
     window.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -663,6 +838,7 @@
       if (e.key === "Escape") {
         cmdModal.classList.remove("show");
         addModal.classList.remove("show");
+        settingsModal.classList.remove("show");
         popover.classList.remove("open");
         return;
       }

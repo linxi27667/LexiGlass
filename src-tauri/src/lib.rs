@@ -4,8 +4,7 @@ pub mod storage;
 
 use chrono::Local;
 use models::{AppStateData, CardKind, MasteryStatus, MemoryCard, QuickJotItem, ReviewGrade};
-use obsidian_sync::parse_obsidian_vocab_markdown;
-use std::path::Path;
+use obsidian_sync::{set_vault_path_in_state, sync_vault_into_state};
 use std::sync::Mutex;
 use storage::StorageEngine;
 use tauri::{AppHandle, Manager, State};
@@ -153,26 +152,26 @@ fn delete_quick_jot(
     Ok(data.clone())
 }
 
-/// 一键同步本机 Obsidian 知识库中的《六级单词.md》与《四级单词.md》
+/// 设置并持久化本地 Obsidian 词库目录路径
+#[tauri::command]
+fn set_obsidian_vault_path(
+    state: State<'_, AppState>,
+    vault_dir: String,
+) -> Result<AppStateData, String> {
+    let mut data = state.data.lock().unwrap();
+    set_vault_path_in_state(&mut data, &vault_dir)?;
+    state.engine.save(&data)?;
+    Ok(data.clone())
+}
+
+/// 一键同步本地 Obsidian 知识库中的《六级单词.md》与《四级单词.md》
 #[tauri::command]
 fn sync_obsidian_vault(
     state: State<'_, AppState>,
     vault_dir: Option<String>,
 ) -> Result<AppStateData, String> {
     let mut data = state.data.lock().unwrap();
-    let dir_str = vault_dir
-        .or_else(|| data.obsidian_vault_path.clone())
-        .unwrap_or_else(|| {
-            r"C:\Users\juncheng.liu\Desktop\Obsidian_Knowledge_Vault\04-系统知识\英语".into()
-        });
-
-    let cet6_path = Path::new(&dir_str).join("六级单词.md");
-    if cet6_path.exists() {
-        let fresh_cet6 = parse_obsidian_vocab_markdown(&cet6_path, "cet6-core", "CET6")?;
-        data.cards.retain(|c| c.deck_id != "cet6-core");
-        data.cards.extend(fresh_cet6);
-    }
-
+    sync_vault_into_state(&mut data, vault_dir.as_deref())?;
     state.engine.save(&data)?;
     Ok(data.clone())
 }
@@ -226,6 +225,7 @@ pub fn run() {
             toggle_star_card,
             add_quick_jot,
             delete_quick_jot,
+            set_obsidian_vault_path,
             sync_obsidian_vault,
             toggle_bubble_window
         ])

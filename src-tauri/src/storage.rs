@@ -1,7 +1,7 @@
 use crate::models::{
     AppStateData, CardKind, Deck, MasteryStatus, MemoryCard, QuickJotItem, ReviewGrade,
 };
-use crate::obsidian_sync::parse_obsidian_vocab_markdown;
+use crate::obsidian_sync::{parse_obsidian_vocab_markdown, resolve_vault_dir};
 use chrono::{Duration, Local};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,8 +69,8 @@ impl StorageEngine {
     }
 
     pub fn default_initial_state() -> AppStateData {
-        let vault_path =
-            r"C:\Users\juncheng.liu\Desktop\Obsidian_Knowledge_Vault\04-系统知识\英语";
+        let resolved_vault = resolve_vault_dir(None, None).filter(|p| Path::new(p).is_dir());
+
         let decks = vec![
             Deck {
                 id: "cet6-core".into(),
@@ -103,16 +103,22 @@ impl StorageEngine {
         ];
 
         let mut cards = Vec::new();
-        let cet6_md = Path::new(vault_path).join("六级单词.md");
-        if cet6_md.exists() {
-            if let Ok(mut parsed) = parse_obsidian_vocab_markdown(&cet6_md, "cet6-core", "CET6") {
-                cards.append(&mut parsed);
+        if let Some(ref vault_path) = resolved_vault {
+            let cet6_md = Path::new(vault_path).join("六级单词.md");
+            if cet6_md.exists() {
+                if let Ok(mut parsed) =
+                    parse_obsidian_vocab_markdown(&cet6_md, "cet6-core", "CET6")
+                {
+                    cards.append(&mut parsed);
+                }
             }
-        }
-        let cet4_md = Path::new(vault_path).join("四级单词.md");
-        if cet4_md.exists() {
-            if let Ok(mut parsed) = parse_obsidian_vocab_markdown(&cet4_md, "cet4-core", "CET4") {
-                cards.append(&mut parsed);
+            let cet4_md = Path::new(vault_path).join("四级单词.md");
+            if cet4_md.exists() {
+                if let Ok(mut parsed) =
+                    parse_obsidian_vocab_markdown(&cet4_md, "cet4-core", "CET4")
+                {
+                    cards.append(&mut parsed);
+                }
             }
         }
 
@@ -166,7 +172,97 @@ impl StorageEngine {
             daily_reviewed_count: 0,
             streak_days: 1,
             last_study_date: Local::now().format("%Y-%m-%d").to_string(),
-            obsidian_vault_path: Some(vault_path.to_string()),
+            obsidian_vault_path: resolved_vault,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obsidian_sync::{TEST_ENV_LOCK, VAULT_DIR_ENV_VAR};
+
+    fn make_sample_card() -> MemoryCard {
+        MemoryCard {
+            id: "test-card-1".into(),
+            deck_id: "cet6-core".into(),
+            group_name: "第1组".into(),
+            kind: CardKind::Vocab,
+            front: "resilient".into(),
+            back: "有弹性的；能迅速恢复的".into(),
+            pos: Some("adj.".into()),
+            phonetic: None,
+            note: None,
+            tags: vec!["CET6".into()],
+            starred: false,
+            status: MasteryStatus::New,
+            interval: 0,
+            ease_factor: 2.5,
+            repetitions: 0,
+            next_review: None,
+        }
+    }
+
+    #[test]
+    fn apply_sm2_review_progresses_and_resets_correctly() {
+        let mut card = make_sample_card();
+
+        // Rep 1: Good -> interval 1, Review
+        StorageEngine::apply_sm2_review(&mut card, ReviewGrade::Good);
+        assert_eq!(card.repetitions, 1);
+        assert_eq!(card.interval, 1);
+        assert_eq!(card.status, MasteryStatus::Review);
+        assert!(card.next_review.is_some());
+
+        // Rep 2: Good -> interval 3, Review
+        StorageEngine::apply_sm2_review(&mut card, ReviewGrade::Good);
+        assert_eq!(card.repetitions, 2);
+        assert_eq!(card.interval, 3);
+        assert_eq!(card.status, MasteryStatus::Review);
+
+        // Rep 3: Good -> interval 7, Review
+        StorageEngine::apply_sm2_review(&mut card, ReviewGrade::Good);
+        assert_eq!(card.repetitions, 3);
+        assert_eq!(card.interval, 7);
+        assert_eq!(card.status, MasteryStatus::Review);
+
+        // Rep 4: Easy -> interval >= 14, Mastered
+        StorageEngine::apply_sm2_review(&mut card, ReviewGrade::Easy);
+        assert_eq!(card.repetitions, 4);
+        assert!(card.interval >= 14);
+        assert_eq!(card.status, MasteryStatus::Mastered);
+
+        // Reset on Again -> repetitions 0, interval 0, Learning
+        StorageEngine::apply_sm2_review(&mut card, ReviewGrade::Again);
+        assert_eq!(card.repetitions, 0);
+        assert_eq!(card.interval, 0);
+        assert_eq!(card.status, MasteryStatus::Learning);
+        assert!(card.ease_factor >= 1.3);
+
+        // Hard -> repetitions 0, interval 1, Learning
+        StorageEngine::apply_sm2_review(&mut card, ReviewGrade::Hard);
+        assert_eq!(card.repetitions, 0);
+        assert_eq!(card.interval, 1);
+        assert_eq!(card.status, MasteryStatus::Learning);
+        assert!(card.ease_factor >= 1.3);
+    }
+
+    #[test]
+    fn default_initial_state_works_cleanly_without_vault_path() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var(VAULT_DIR_ENV_VAR).ok();
+        std::env::remove_var(VAULT_DIR_ENV_VAR);
+
+        let state = StorageEngine::default_initial_state();
+
+        if let Some(v) = prev {
+            std::env::set_var(VAULT_DIR_ENV_VAR, v);
+        }
+
+        assert_eq!(state.obsidian_vault_path, None);
+        assert_eq!(state.decks.len(), 4);
+        assert!(!state.cards.is_empty());
+        assert!(state.cards.iter().any(|c| c.id == "tech-1"));
+        assert!(!state.quick_jots.is_empty());
     }
 }

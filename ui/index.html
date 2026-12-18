@@ -31,6 +31,9 @@
       </div>
 
       <div class="titlebar-actions">
+        <button class="glass-btn" id="openSettingsModalBtn" title="配置本地 Obsidian 词库目录并同步">
+          ⚙️ 词库设置
+        </button>
         <button class="glass-btn" id="openAddCardModalBtn" title="添加单词、命令或任意知识卡片">
           ➕ 新建记忆卡
         </button>
@@ -291,11 +294,36 @@
       </div>
       <select class="glass-select" id="newCardDeckSelect" style="width:100%; height:38px;"></select>
       <input type="text" class="jot-input" id="newCardFront" placeholder="卡片正面：英文单词 / 技术问题 / Linux命令" />
-      <input type="text" class="jot-input" id="newCardPos" placeholder="词性或分类标签（如 adj. / C语言 / 运维规则）" />
+      <input type="text" class="jot-input" id="newCardPos" placeholder="词性或分类标签（如 adj. / C语言 / 系统架构）" />
       <input type="text" class="jot-input" id="newCardBack" placeholder="卡片背面：中文释义 / 答案详解" />
       <input type="text" class="jot-input" id="newCardNote" placeholder="补充笔记 / 真题搭配 / 代码示例（选填）" />
       <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:6px;">
         <button class="glass-btn primary" id="confirmAddCardBtn">💾 保存到卡组</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== 模态框 3：Obsidian 本地词库目录设置与同步 ===== -->
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal-glass">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:700; font-size:15px;">⚙️ Obsidian 词库目录设置</span>
+        <button class="glass-btn" id="closeSettingsModalBtn" style="height:28px;">✕</button>
+      </div>
+      <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.6;">
+        指定包含 <span class="kbd-tag">六级单词.md</span> 或 <span class="kbd-tag">四级单词.md</span> 的本地文件夹（未配置时自动使用内置 1,534 张词卡；桌面端也支持 <span class="kbd-tag">LEXIGLASS_VAULT_DIR</span> 环境变量）。
+      </div>
+      <input type="text" class="jot-input" id="obsidianVaultInput" placeholder="输入或粘贴本地 Obsidian 词库文件夹路径（如 D:\Obsidian\Vocab）" autocomplete="off" />
+      <input type="file" id="vaultFolderPicker" webkitdirectory directory multiple style="display:none;" />
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <button class="glass-btn" id="pickVaultFolderBtn" title="选择本地文件夹直接导入其中的 Markdown 词库">📂 选择文件夹</button>
+        <div style="display:flex; gap:8px;">
+          <button class="glass-btn" id="saveVaultPathBtn">💾 保存目录</button>
+          <button class="glass-btn primary" id="syncVaultBtn">🔄 同步词库</button>
+        </div>
+      </div>
+      <div id="vaultSettingsStatus" style="font-size:12px; color:var(--text-secondary); padding:10px 12px; border-radius:10px; background:rgba(255,255,255,0.04); border:1px solid var(--glass-border); line-height:1.5;">
+        当前状态：未配置外部目录（使用内置词库）
       </div>
     </div>
   </div>

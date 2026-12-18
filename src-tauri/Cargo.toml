@@ -1,6 +1,6 @@
 [package]
 name = "lexiglass"
-version = "0.1.0"
+version = "0.2.0"
 description = "琉璃记 (LexiGlass) — 基于 Rust 的现代毛玻璃全能记忆与大屏角落随手记气泡软件"
 authors = ["linxi27667 <linxi27667@gmail.com>"]
 license = "MIT"
@@ -15,7 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.0.0", features = [] }
 
 [dependencies]
-tauri = { version = "2.0.0", features = ["tray-icon"] }
+tauri = { version = "2.0.0", features = ["tray-icon", "macos-private-api"] }
 window-vibrancy = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

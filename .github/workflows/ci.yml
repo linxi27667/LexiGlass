@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  security-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check syntax & zero personal path/secret leakage
+        run: |
+          node --check ui/app.js
+          node --check ui/data/builtin_decks.js
+          python3 - <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+
+          forbidden = [
+              "juncheng" + ".liu",
+              "308" + "17",
+              "C:\\" + "Users\\",
+              "C:/" + "Users/",
+              "D:\\" + "项目\\",
+              "gao" + "chang",
+              "高" + "昌",
+              "Gc_" + "Iot",
+              "GcCar" + "Lifts",
+              "K3" + "Cloud",
+              "Obsidian_Knowledge_" + "Vault",
+          ]
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for rel in files:
+              p = Path(rel)
+              if not p.is_file():
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              low = txt.lower()
+              for pat in forbidden:
+                  if pat.lower() in low:
+                      hits.append(f"{rel} matched {pat!r}")
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          print(f"Security hygiene check passed across {len(files)} tracked files.")
+          PY
+
+  rust-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tauri v2 Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Run cargo check
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Run cargo test
+        run: cargo test --manifest-path src-tauri/Cargo.toml
