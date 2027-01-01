@@ -1,5 +1,7 @@
-use crate::analytics::record_review_event;
-use crate::fsrs::{apply_fsrs_review_on_date, preview_fsrs_intervals, FsrsParams};
+use crate::analytics::record_review_event_with_telemetry;
+use crate::fsrs::{
+    apply_fsrs_review_on_date, current_retrievability, preview_fsrs_intervals, FsrsParams,
+};
 use crate::models::{
     AppStateData, CardKind, Deck, IntervalPreview, MasteryStatus, MemoryCard, QuickJotItem,
     ReviewGrade, SchedulerKind,
@@ -90,8 +92,15 @@ impl StorageEngine {
     ) -> bool {
         let scheduler = state.scheduler;
         let mut reviewed_deck_id: Option<String> = None;
+        let mut pred_r: Option<f64> = None;
+        let mut elapsed_opt: Option<u32> = None;
 
         if let Some(card) = state.cards.iter_mut().find(|c| c.id == card_id) {
+            if card.stability > 0.0 {
+                let (elapsed, r) = current_retrievability(card, today);
+                pred_r = Some((r * 10_000.0).round() / 10_000.0);
+                elapsed_opt = Some(elapsed);
+            }
             match scheduler {
                 SchedulerKind::Fsrs => {
                     let params = FsrsParams::default();
@@ -105,7 +114,15 @@ impl StorageEngine {
         }
 
         if let Some(deck_id) = reviewed_deck_id {
-            record_review_event(state, card_id, &deck_id, grade as u8, today);
+            record_review_event_with_telemetry(
+                state,
+                card_id,
+                &deck_id,
+                grade as u8,
+                today,
+                pred_r,
+                elapsed_opt,
+            );
             true
         } else {
             false

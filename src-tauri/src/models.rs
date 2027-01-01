@@ -154,6 +154,10 @@ pub struct ReviewLogEntry {
     pub grade: u8, // 1..=4
     #[serde(default)]
     pub scheduler: SchedulerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_retrievability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_days: Option<u32>,
 }
 
 /// 预测四个评分档位对应的下次复习天数（供前端按钮实时提示）

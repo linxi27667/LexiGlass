@@ -1,4 +1,6 @@
 pub mod analytics;
+pub mod calibration;
+pub mod forecast;
 pub mod fsrs;
 pub mod io_deck;
 pub mod models;
@@ -6,7 +8,12 @@ pub mod obsidian_sync;
 pub mod storage;
 
 use analytics::{compute_study_analytics_today, StudyAnalytics};
+use calibration::{
+    audit_deck_health, export_calibration_bins_tsv, export_health_issues_tsv,
+    export_health_report_json, CalibrationConfig, DeckHealthReport, HealthAuditConfig,
+};
 use chrono::Local;
+use forecast::{forecast_workload, ForecastConfig, ForecastMode, WorkloadForecastReport};
 use io_deck::{
     export_deck_anki_tsv, export_deck_csv, export_deck_json, import_deck_anki_tsv,
     import_deck_csv, import_deck_json, ImportReport,
@@ -79,6 +86,87 @@ fn preview_card_intervals(
 fn get_study_analytics(state: State<'_, AppState>) -> StudyAnalytics {
     let data = state.data.lock().unwrap();
     compute_study_analytics_today(&data)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct WorkloadForecastRequest {
+    horizon_days: Option<u32>,
+    daily_new_cards: Option<usize>,
+    target_retention: Option<f64>,
+    daily_review_cap_warning: Option<usize>,
+    monte_carlo_trials: Option<usize>,
+    seed: Option<u64>,
+    deck_id: Option<String>,
+}
+
+#[tauri::command]
+fn get_workload_forecast(
+    state: State<'_, AppState>,
+    request: Option<WorkloadForecastRequest>,
+) -> WorkloadForecastReport {
+    let data = state.data.lock().unwrap();
+    let req = request.unwrap_or_default();
+    let mode = match req.monte_carlo_trials {
+        Some(t) if t > 0 => ForecastMode::MonteCarlo {
+            trials: t,
+            seed: req.seed.unwrap_or(2026_0401),
+        },
+        _ => ForecastMode::Deterministic,
+    };
+    let mut cfg = ForecastConfig::days_30();
+    cfg.horizon_days = req.horizon_days.unwrap_or(30).clamp(1, 365);
+    cfg.daily_new_cards = req.daily_new_cards.unwrap_or(20);
+    cfg.target_retention = req.target_retention.unwrap_or(0.90);
+    cfg.daily_review_cap_warning = req.daily_review_cap_warning.unwrap_or(120);
+    cfg.mode = mode;
+    cfg.deck_id = req.deck_id;
+    forecast_workload(&data.cards, Local::now().date_naive(), &cfg)
+}
+
+#[tauri::command]
+fn get_deck_health_report(
+    state: State<'_, AppState>,
+    deck_id: Option<String>,
+    num_bins: Option<usize>,
+) -> DeckHealthReport {
+    let data = state.data.lock().unwrap();
+    let cal_cfg = CalibrationConfig {
+        num_bins: num_bins.unwrap_or(10),
+        deck_id: deck_id.clone(),
+        ..CalibrationConfig::default()
+    };
+    let health_cfg = HealthAuditConfig {
+        deck_id,
+        ..HealthAuditConfig::default()
+    };
+    audit_deck_health(&data, Local::now().date_naive(), &cal_cfg, &health_cfg)
+}
+
+#[tauri::command]
+fn export_deck_health_report(
+    state: State<'_, AppState>,
+    format: String,
+    deck_id: Option<String>,
+) -> Result<String, String> {
+    let data = state.data.lock().unwrap();
+    let cal_cfg = CalibrationConfig {
+        deck_id: deck_id.clone(),
+        ..CalibrationConfig::default()
+    };
+    let health_cfg = HealthAuditConfig {
+        deck_id,
+        ..HealthAuditConfig::default()
+    };
+    let report = audit_deck_health(&data, Local::now().date_naive(), &cal_cfg, &health_cfg);
+    match format.trim().to_lowercase().as_str() {
+        "json" => export_health_report_json(&report),
+        "tsv" | "issues_tsv" => Ok(export_health_issues_tsv(&report)),
+        "calibration_tsv" | "bins_tsv" => Ok(export_calibration_bins_tsv(&report.calibration)),
+        other => Err(format!(
+            "不支持的健康报告导出格式: {}（可选 json / issues_tsv / calibration_tsv）",
+            other
+        )),
+    }
 }
 
 #[tauri::command]
@@ -312,6 +400,9 @@ pub fn run() {
             review_card,
             preview_card_intervals,
             get_study_analytics,
+            get_workload_forecast,
+            get_deck_health_report,
+            export_deck_health_report,
             export_cards,
             import_cards,
             toggle_star_card,

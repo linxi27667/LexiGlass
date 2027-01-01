@@ -67,6 +67,19 @@ pub fn record_review_event(
     grade: u8,
     today: NaiveDate,
 ) {
+    record_review_event_with_telemetry(state, card_id, deck_id, grade, today, None, None);
+}
+
+/// 记入含 FSRS 预测可提取概率与间隔天数的复习流水（驱动保留率校准）
+pub fn record_review_event_with_telemetry(
+    state: &mut AppStateData,
+    card_id: &str,
+    deck_id: &str,
+    grade: u8,
+    today: NaiveDate,
+    predicted_retrievability: Option<f64>,
+    elapsed_days: Option<u32>,
+) {
     let today_str = today.format("%Y-%m-%d").to_string();
     if state.last_study_date != today_str {
         state.daily_reviewed_count = 0;
@@ -79,6 +92,8 @@ pub fn record_review_event(
         deck_id: deck_id.to_string(),
         grade,
         scheduler: state.scheduler,
+        predicted_retrievability,
+        elapsed_days,
     });
     let (curr, _) = compute_streaks(&state.review_logs, today);
     state.streak_days = curr.max(1);
@@ -338,15 +353,15 @@ mod tests {
             scheduler: SchedulerKind::Fsrs,
             review_logs: vec![
                 // Historical 4-day streak (Dec 10..13)
-                ReviewLogEntry { date: "2026-12-10".into(), card_id: "c1".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
-                ReviewLogEntry { date: "2026-12-11".into(), card_id: "c1".into(), deck_id: "cet6-core".into(), grade: 4, scheduler: SchedulerKind::Fsrs },
-                ReviewLogEntry { date: "2026-12-12".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 1, scheduler: SchedulerKind::Fsrs },
-                ReviewLogEntry { date: "2026-12-13".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
+                ReviewLogEntry { date: "2026-12-10".into(), card_id: "c1".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+                ReviewLogEntry { date: "2026-12-11".into(), card_id: "c1".into(), deck_id: "cet6-core".into(), grade: 4, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+                ReviewLogEntry { date: "2026-12-12".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 1, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+                ReviewLogEntry { date: "2026-12-13".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
                 // Gap on Dec 14..17, then current 3-day streak (Dec 18..20)
-                ReviewLogEntry { date: "2026-12-18".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
-                ReviewLogEntry { date: "2026-12-19".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 4, scheduler: SchedulerKind::Fsrs },
-                ReviewLogEntry { date: "2026-12-20".into(), card_id: "c1".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
-                ReviewLogEntry { date: "2026-12-20".into(), card_id: "c3".into(), deck_id: "cet6-core".into(), grade: 2, scheduler: SchedulerKind::Fsrs },
+                ReviewLogEntry { date: "2026-12-18".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+                ReviewLogEntry { date: "2026-12-19".into(), card_id: "c2".into(), deck_id: "cet6-core".into(), grade: 4, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+                ReviewLogEntry { date: "2026-12-20".into(), card_id: "c1".into(), deck_id: "cet6-core".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+                ReviewLogEntry { date: "2026-12-20".into(), card_id: "c3".into(), deck_id: "cet6-core".into(), grade: 2, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
             ],
         };
 
@@ -381,15 +396,15 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
         // Studied Dec 18 & Dec 19, not yet today -> current streak still 2
         let logs_yesterday = vec![
-            ReviewLogEntry { date: "2026-12-18".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
-            ReviewLogEntry { date: "2026-12-19".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
+            ReviewLogEntry { date: "2026-12-18".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+            ReviewLogEntry { date: "2026-12-19".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
         ];
         assert_eq!(compute_streaks(&logs_yesterday, today), (2, 2));
 
         // Last studied Dec 18 (2 days ago) -> current streak 0, longest 2
         let logs_broken = vec![
-            ReviewLogEntry { date: "2026-12-17".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
-            ReviewLogEntry { date: "2026-12-18".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs },
+            ReviewLogEntry { date: "2026-12-17".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
+            ReviewLogEntry { date: "2026-12-18".into(), card_id: "c1".into(), deck_id: "d".into(), grade: 3, scheduler: SchedulerKind::Fsrs, predicted_retrievability: None, elapsed_days: None },
         ];
         assert_eq!(compute_streaks(&logs_broken, today), (0, 2));
     }
