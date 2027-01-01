@@ -1,9 +1,20 @@
+pub mod analytics;
+pub mod fsrs;
+pub mod io_deck;
 pub mod models;
 pub mod obsidian_sync;
 pub mod storage;
 
+use analytics::{compute_study_analytics_today, StudyAnalytics};
 use chrono::Local;
-use models::{AppStateData, CardKind, MasteryStatus, MemoryCard, QuickJotItem, ReviewGrade};
+use io_deck::{
+    export_deck_anki_tsv, export_deck_csv, export_deck_json, import_deck_anki_tsv,
+    import_deck_csv, import_deck_json, ImportReport,
+};
+use models::{
+    AppStateData, CardKind, IntervalPreview, MasteryStatus, MemoryCard, QuickJotItem, ReviewGrade,
+    SchedulerKind,
+};
 use obsidian_sync::{set_vault_path_in_state, sync_vault_into_state};
 use std::sync::Mutex;
 use storage::StorageEngine;
@@ -21,25 +32,94 @@ fn get_app_state(state: State<'_, AppState>) -> AppStateData {
 }
 
 #[tauri::command]
+fn set_scheduler(
+    state: State<'_, AppState>,
+    scheduler: SchedulerKind,
+) -> Result<AppStateData, String> {
+    let mut data = state.data.lock().unwrap();
+    data.scheduler = scheduler;
+    state.engine.save(&data)?;
+    Ok(data.clone())
+}
+
+#[tauri::command]
 fn review_card(
     state: State<'_, AppState>,
     card_id: String,
     grade: u8,
 ) -> Result<AppStateData, String> {
     let mut data = state.data.lock().unwrap();
-    let review_grade = match grade {
-        1 => ReviewGrade::Again,
-        2 => ReviewGrade::Hard,
-        3 => ReviewGrade::Good,
-        _ => ReviewGrade::Easy,
-    };
+    let review_grade = ReviewGrade::from_u8(grade);
+    let today = Local::now().date_naive();
 
-    if let Some(card) = data.cards.iter_mut().find(|c| c.id == card_id) {
-        StorageEngine::apply_sm2_review(card, review_grade);
-        data.daily_reviewed_count += 1;
-    }
+    StorageEngine::apply_review_with_scheduler(&mut data, &card_id, review_grade, today);
     state.engine.save(&data)?;
     Ok(data.clone())
+}
+
+#[tauri::command]
+fn preview_card_intervals(
+    state: State<'_, AppState>,
+    card_id: String,
+) -> Result<IntervalPreview, String> {
+    let data = state.data.lock().unwrap();
+    let card = data
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .ok_or_else(|| format!("未找到卡片: {}", card_id))?;
+    Ok(StorageEngine::preview_intervals(
+        card,
+        data.scheduler,
+        Local::now().date_naive(),
+    ))
+}
+
+#[tauri::command]
+fn get_study_analytics(state: State<'_, AppState>) -> StudyAnalytics {
+    let data = state.data.lock().unwrap();
+    compute_study_analytics_today(&data)
+}
+
+#[tauri::command]
+fn export_cards(
+    state: State<'_, AppState>,
+    format: String,
+    deck_id: Option<String>,
+) -> Result<String, String> {
+    let data = state.data.lock().unwrap();
+    let target = deck_id.as_deref();
+    match format.trim().to_lowercase().as_str() {
+        "json" => export_deck_json(&data, target),
+        "csv" => Ok(export_deck_csv(&data, target)),
+        "anki" | "anki_tsv" | "tsv" => Ok(export_deck_anki_tsv(&data, target)),
+        other => Err(format!("不支持的导出格式: {}（可选 json / csv / anki_tsv）", other)),
+    }
+}
+
+#[tauri::command]
+fn import_cards(
+    state: State<'_, AppState>,
+    format: String,
+    deck_id: String,
+    payload: String,
+    overwrite_duplicates: Option<bool>,
+) -> Result<ImportReport, String> {
+    let mut data = state.data.lock().unwrap();
+    let overwrite = overwrite_duplicates.unwrap_or(false);
+    let report = match format.trim().to_lowercase().as_str() {
+        "json" => import_deck_json(&mut data, &deck_id, &payload, overwrite)?,
+        "csv" => import_deck_csv(&mut data, &deck_id, &payload, overwrite)?,
+        "anki" | "anki_tsv" | "tsv" => import_deck_anki_tsv(&mut data, &deck_id, &payload, overwrite)?,
+        other => {
+            return Err(format!(
+                "不支持的导入格式: {}（可选 json / csv / anki_tsv）",
+                other
+            ))
+        }
+    };
+    state.engine.save(&data)?;
+    Ok(report)
 }
 
 #[tauri::command]
@@ -133,6 +213,13 @@ fn add_quick_jot(
                 ease_factor: 2.5,
                 repetitions: 0,
                 next_review: None,
+                stability: 0.0,
+                difficulty: 0.0,
+                elapsed_days: 0,
+                scheduled_days: 0,
+                retrievability: 1.0,
+                lapses: 0,
+                last_review: None,
             },
         );
     }
@@ -221,7 +308,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_state,
+            set_scheduler,
             review_card,
+            preview_card_intervals,
+            get_study_analytics,
+            export_cards,
+            import_cards,
             toggle_star_card,
             add_quick_jot,
             delete_quick_jot,

@@ -169,6 +169,13 @@ pub fn parse_obsidian_vocab_markdown(
             ease_factor: 2.5,
             repetitions: 0,
             next_review: None,
+            stability: 0.0,
+            difficulty: 0.0,
+            elapsed_days: 0,
+            scheduled_days: 0,
+            retrievability: 1.0,
+            lapses: 0,
+            last_review: None,
         });
     }
 

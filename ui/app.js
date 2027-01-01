@@ -1,12 +1,22 @@
 /**
- * 琉璃记 (LexiGlass) — 前端状态机与 Rust Tauri v2 双模桥接引擎
- * - 支持在 Tauri v2 原生 Rust 宿主中调用后端 IPC 命令
- * - 支持直接双击启动时通过 localStorage + BroadcastChannel 实时多窗口同步
+ * 琉璃记 (LexiGlass v0.3.0) — 前端状态机与 Rust Tauri v2 双模桥接引擎
+ * - 支持在 Tauri v2 原生 Rust 宿主中调用后端 IPC 命令（FSRS-5 / SM-2 / 365天分析 / JSON·CSV·Anki TSV 导入导出）
+ * - 支持直接双击启动时通过 localStorage + BroadcastChannel 实时多窗口同步（完整内置同口径 FSRS-5 与分析引擎）
  */
 (function () {
   const STORAGE_KEY = "LEXIGLASS_STATE_V1";
   const syncChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("lexiglass_sync") : null;
   const isTauri = Boolean(window.__TAURI__ && window.__TAURI__.core);
+
+  // ===== FSRS-5 默认 19 权重（与 Rust fsrs.rs 完全对齐） =====
+  const FSRS_W = [
+    0.40255, 1.18385, 3.173, 15.69105, 7.1949, 0.5345, 1.4604, 0.0046,
+    1.54575, 0.1192, 1.01925, 1.9395, 0.11, 0.29605, 2.2698, 0.2315,
+    2.9898, 0.51655, 0.6621
+  ];
+  const FSRS_FACTOR = 19 / 81;
+  const FSRS_DECAY = -0.5;
+  const FSRS_RETENTION = 0.9;
 
   const DEFAULT_DECKS = [
     { id: "cet6-core", name: "CET-6 六级核心必考 1000 词", subtitle: "50组完整版 · 含真题搭配与亮点词 ★", icon: "🎓", category: "vocab" },
@@ -15,8 +25,50 @@
     { id: "quick-jot-deck", name: "随手记 · 生词与灵感收件箱", subtitle: "大屏角落气泡窗随手录入的词条与笔记", icon: "🫧", category: "custom" }
   ];
 
+  function todayIso() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function addDaysIso(baseIso, days) {
+    const dt = new Date(`${baseIso}T00:00:00`);
+    dt.setDate(dt.getDate() + days);
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, "0");
+    const d = String(dt.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function diffDaysIso(fromIso, toIso) {
+    if (!fromIso || !toIso) return 0;
+    const a = new Date(`${fromIso}T00:00:00`);
+    const b = new Date(`${toIso}T00:00:00`);
+    return Math.round((b - a) / 86400000);
+  }
+
+  function ensureCardDefaults(c) {
+    return {
+      ease_factor: 2.5,
+      repetitions: 0,
+      interval: 0,
+      stability: 0,
+      difficulty: 0,
+      elapsed_days: 0,
+      scheduled_days: 0,
+      retrievability: 1.0,
+      lapses: 0,
+      last_review: null,
+      next_review: null,
+      tags: [],
+      ...c
+    };
+  }
+
   function createInitialState() {
-    const builtin = (window.LEXIGLASS_BUILTIN_CARDS || []).map(c => ({ ...c }));
+    const builtin = (window.LEXIGLASS_BUILTIN_CARDS || []).map(ensureCardDefaults);
     const initialJots = [
       { id: "jot-init-1", content: "unprecedented", translation: "adj. 史无前例的；空前的（六级作文首段高频词）", pos: "adj.", tag: "#六级生词", created_at: "刚刚" },
       { id: "jot-init-2", content: "address the climate crisis", translation: "熟词僻义：address 作动词意为「应对、着手解决」而非地址", pos: "v.", tag: "#熟词僻义", created_at: "刚刚" },
@@ -28,8 +80,10 @@
       quick_jots: initialJots,
       daily_reviewed_count: 0,
       streak_days: 1,
-      last_study_date: new Date().toISOString().slice(0, 10),
-      obsidian_vault_path: null
+      last_study_date: todayIso(),
+      obsidian_vault_path: null,
+      scheduler: "fsrs",
+      review_logs: []
     };
   }
 
@@ -38,7 +92,11 @@
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.cards) && parsed.cards.length >= 1000) {
+        if (parsed && Array.isArray(parsed.cards) && parsed.cards.length >= 1) {
+          parsed.cards = parsed.cards.map(ensureCardDefaults);
+          if (!parsed.scheduler) parsed.scheduler = "fsrs";
+          if (!Array.isArray(parsed.review_logs)) parsed.review_logs = [];
+          if (!Array.isArray(parsed.decks) || !parsed.decks.length) parsed.decks = DEFAULT_DECKS;
           return parsed;
         }
       }
@@ -61,6 +119,443 @@
     }
   }
 
+  // ===== 前端 FSRS-5 & SM-2 调度实现（浏览器离线模式使用） =====
+  function fsrsForgettingCurve(elapsed, s) {
+    if (s <= 0) return 0;
+    return Math.min(1, Math.max(0, Math.pow(1 + (FSRS_FACTOR * Math.max(0, elapsed)) / s, FSRS_DECAY)));
+  }
+
+  function fsrsNextInterval(s) {
+    if (s <= 0) return 1;
+    const raw = (s / FSRS_FACTOR) * (Math.pow(FSRS_RETENTION, 1 / FSRS_DECAY) - 1);
+    return Math.min(36500, Math.max(1, Math.round(raw)));
+  }
+
+  function fsrsInitD(g) {
+    return Math.min(10, Math.max(1, FSRS_W[4] - Math.exp(FSRS_W[5] * (g - 1)) + 1));
+  }
+
+  function fsrsNextD(d, g) {
+    const delta = -FSRS_W[6] * (g - 3);
+    const nextD = d + delta * ((10 - d) / 9);
+    const d0Easy = fsrsInitD(4);
+    return Math.min(10, Math.max(1, FSRS_W[7] * d0Easy + (1 - FSRS_W[7]) * nextD));
+  }
+
+  function applyFsrsLocal(card, grade, today) {
+    if ((card.stability || 0) <= 0 && ((card.interval || 0) > 0 || (card.repetitions || 0) > 0)) {
+      card.stability = Math.max(0.5, card.interval || 1);
+      card.difficulty = Math.min(10, Math.max(1, 10 - ((card.ease_factor || 2.5) - 1.3) * 4));
+    }
+
+    const isFirst = (card.stability || 0) <= 0 && (card.repetitions || 0) === 0;
+    if (isFirst) {
+      card.elapsed_days = 0;
+      card.stability = Math.max(0.1, FSRS_W[Math.min(3, Math.max(0, grade - 1))]);
+      card.difficulty = fsrsInitD(grade);
+      card.retrievability = 1.0;
+      if (grade === 1) {
+        card.lapses = (card.lapses || 0) + 1;
+        card.repetitions = 0;
+        card.scheduled_days = 0;
+        card.status = "learning";
+      } else if (grade === 2) {
+        card.repetitions = 1;
+        card.scheduled_days = Math.min(2, fsrsNextInterval(card.stability));
+        card.status = "learning";
+      } else if (grade === 3) {
+        card.repetitions = 1;
+        card.scheduled_days = fsrsNextInterval(card.stability);
+        card.status = "review";
+      } else {
+        card.repetitions = 1;
+        card.scheduled_days = Math.max(4, fsrsNextInterval(card.stability));
+        card.status = card.scheduled_days >= 14 ? "mastered" : "review";
+      }
+    } else {
+      const elapsed = card.last_review ? Math.max(0, diffDaysIso(card.last_review, today)) : (card.elapsed_days || 0);
+      const r = fsrsForgettingCurve(elapsed, card.stability);
+      card.elapsed_days = elapsed;
+      card.retrievability = Math.round(r * 10000) / 10000;
+
+      const newD = fsrsNextD(Math.max(1, card.difficulty || 5), grade);
+      let newS;
+      if (elapsed === 0) {
+        newS = Math.max(0.1, card.stability * Math.exp(FSRS_W[17] * (grade - 3 + FSRS_W[18])));
+      } else if (grade === 1) {
+        const post =
+          FSRS_W[11] *
+          Math.pow(newD, -FSRS_W[12]) *
+          (Math.pow(card.stability + 1, FSRS_W[13]) - 1) *
+          Math.exp(FSRS_W[14] * (1 - r));
+        newS = Math.max(0.1, Math.min(card.stability, post));
+      } else {
+        const hardPen = grade === 2 ? FSRS_W[15] : 1;
+        const easyBon = grade === 4 ? FSRS_W[16] : 1;
+        const factor =
+          Math.exp(FSRS_W[8]) *
+          (11 - newD) *
+          Math.pow(card.stability, -FSRS_W[9]) *
+          (Math.exp(FSRS_W[10] * (1 - r)) - 1) *
+          hardPen *
+          easyBon;
+        newS = Math.max(0.1, card.stability * (1 + factor));
+      }
+
+      card.difficulty = Math.round(newD * 10000) / 10000;
+      card.stability = Math.round(newS * 10000) / 10000;
+
+      if (grade === 1) {
+        card.lapses = (card.lapses || 0) + 1;
+        card.repetitions = 0;
+        card.scheduled_days = 0;
+        card.status = "learning";
+      } else if (grade === 2) {
+        card.repetitions = (card.repetitions || 0) + 1;
+        card.scheduled_days = Math.max(1, fsrsNextInterval(card.stability));
+        card.status = "review";
+      } else if (grade === 3) {
+        card.repetitions = (card.repetitions || 0) + 1;
+        card.scheduled_days = fsrsNextInterval(card.stability);
+        card.status = card.scheduled_days >= 21 ? "mastered" : "review";
+      } else {
+        card.repetitions = (card.repetitions || 0) + 1;
+        card.scheduled_days = Math.max(fsrsNextInterval(card.stability), 2);
+        card.status = card.scheduled_days >= 14 ? "mastered" : "review";
+      }
+    }
+
+    card.interval = card.scheduled_days;
+    card.last_review = today;
+    card.next_review = addDaysIso(today, card.scheduled_days);
+  }
+
+  function applySm2Local(card, grade, today) {
+    if (grade < 3) {
+      if (grade === 1) card.lapses = (card.lapses || 0) + 1;
+      card.repetitions = 0;
+      card.interval = grade === 1 ? 0 : 1;
+      card.status = "learning";
+    } else {
+      card.repetitions = (card.repetitions || 0) + 1;
+      if (card.repetitions === 1) card.interval = 1;
+      else if (card.repetitions === 2) card.interval = 3;
+      else if (card.repetitions === 3) card.interval = 7;
+      else card.interval = Math.round((card.interval || 7) * (card.ease_factor || 2.5));
+      card.status = grade === 4 || card.interval >= 14 ? "mastered" : "review";
+    }
+    const ef = (card.ease_factor || 2.5) + (0.1 - (5 - grade) * (0.08 + (5 - grade) * 0.02));
+    card.ease_factor = Math.max(1.3, Math.round(ef * 100) / 100);
+    card.scheduled_days = card.interval;
+    card.last_review = today;
+    card.next_review = addDaysIso(today, card.interval);
+  }
+
+  function previewIntervalsLocal(card, scheduler) {
+    const today = todayIso();
+    const sim = (g) => {
+      const clone = { ...card };
+      if (scheduler === "sm2") applySm2Local(clone, g, today);
+      else applyFsrsLocal(clone, g, today);
+      return clone.scheduled_days ?? clone.interval ?? 0;
+    };
+    return {
+      scheduler,
+      again_days: sim(1),
+      hard_days: sim(2),
+      good_days: sim(3),
+      easy_days: sim(4)
+    };
+  }
+
+  function formatDaysLabel(days, fallback) {
+    if (days <= 0) return fallback || "立即重现";
+    if (days === 1) return "1 天后";
+    if (days < 30) return `${days} 天后`;
+    const months = (days / 30).toFixed(1).replace(/\.0$/, "");
+    return `${months} 个月后`;
+  }
+
+  // ===== 本地学习热力图与分析计算（与 Rust analytics.rs 同口径） =====
+  function computeAnalyticsLocal(state) {
+    const today = todayIso();
+    const logs = Array.isArray(state.review_logs) ? state.review_logs : [];
+    const dailyCounts = new Map();
+    let passAll = 0;
+    let total30 = 0;
+    let pass30 = 0;
+    const cutoff30 = addDaysIso(today, -29);
+
+    for (const log of logs) {
+      if (!log || !log.date) continue;
+      dailyCounts.set(log.date, (dailyCounts.get(log.date) || 0) + 1);
+      const passed = Number(log.grade) >= 3;
+      if (passed) passAll++;
+      if (log.date >= cutoff30 && log.date <= today) {
+        total30++;
+        if (passed) pass30++;
+      }
+    }
+
+    const heatmap_365 = [];
+    for (let offset = 364; offset >= 0; offset--) {
+      const dt = addDaysIso(today, -offset);
+      const cnt = dailyCounts.get(dt) || 0;
+      const lvl = cnt === 0 ? 0 : cnt <= 4 ? 1 : cnt <= 14 ? 2 : cnt <= 29 ? 3 : 4;
+      heatmap_365.push({ date: dt, count: cnt, level: lvl });
+    }
+
+    // Streak 计算
+    const dates = Array.from(dailyCounts.keys()).sort();
+    let longest = 0;
+    let run = 0;
+    for (let i = 0; i < dates.length; i++) {
+      if (i > 0 && diffDaysIso(dates[i - 1], dates[i]) === 1) run++;
+      else run = 1;
+      if (run > longest) longest = run;
+    }
+
+    let current = 0;
+    let anchor = dailyCounts.has(today) ? today : dailyCounts.has(addDaysIso(today, -1)) ? addDaysIso(today, -1) : null;
+    while (anchor && dailyCounts.has(anchor)) {
+      current++;
+      anchor = addDaysIso(anchor, -1);
+    }
+
+    // 7 天预测
+    const buckets = [0, 0, 0, 0, 0, 0, 0];
+    const dueByDeck = new Map();
+    for (const c of state.cards) {
+      if (c.next_review) {
+        const diff = diffDaysIso(today, c.next_review);
+        if (diff <= 0) {
+          buckets[0]++;
+          dueByDeck.set(c.deck_id, (dueByDeck.get(c.deck_id) || 0) + 1);
+        } else if (diff < 7) {
+          buckets[diff]++;
+        }
+      } else if (c.status === "learning") {
+        buckets[0]++;
+        dueByDeck.set(c.deck_id, (dueByDeck.get(c.deck_id) || 0) + 1);
+      }
+    }
+
+    const forecast_7d = buckets.map((cnt, idx) => ({
+      date: addDaysIso(today, idx),
+      due_count: cnt
+    }));
+
+    const deck_mastery = (state.decks || []).map(d => {
+      const cards = state.cards.filter(c => c.deck_id === d.id);
+      const total = cards.length;
+      const mastered = cards.filter(c => c.status === "mastered").length;
+      const review = cards.filter(c => c.status === "review").length;
+      const learning = cards.filter(c => c.status === "learning").length;
+      const newCnt = cards.filter(c => c.status === "new" || !c.status).length;
+      return {
+        deck_id: d.id,
+        deck_name: d.name,
+        total,
+        new_count: newCnt,
+        learning_count: learning,
+        review_count: review,
+        mastered_count: mastered,
+        due_today: dueByDeck.get(d.id) || 0,
+        mastery_pct: total > 0 ? Math.round((mastered / total) * 1000) / 10 : 0
+      };
+    });
+
+    const retention_rate = logs.length > 0 ? Math.round((passAll / logs.length) * 1000) / 10 : 100.0;
+    const retention_30d = total30 > 0 ? Math.round((pass30 / total30) * 1000) / 10 : retention_rate;
+
+    return {
+      scheduler: state.scheduler || "fsrs",
+      total_reviews: logs.length,
+      today_reviews: dailyCounts.get(today) || 0,
+      current_streak: current,
+      longest_streak: longest,
+      retention_rate,
+      retention_30d,
+      due_today_total: buckets[0],
+      heatmap_365,
+      deck_mastery,
+      forecast_7d
+    };
+  }
+
+  // ===== 浏览器端 CSV / Anki TSV / JSON 导入导出回退实现 =====
+  function escapeCsvCell(v) {
+    const s = String(v ?? "");
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+
+  function parseCsvRows(text) {
+    const cleaned = text.replace(/^\uFEFF/, "");
+    const rows = [];
+    let row = [];
+    let field = "";
+    let inQuotes = false;
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (cleaned[i + 1] === '"') {
+            field += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch === '"' && field === "") {
+        inQuotes = true;
+      } else if (ch === ",") {
+        row.push(field);
+        field = "";
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && cleaned[i + 1] === "\n") i++;
+        row.push(field);
+        field = "";
+        if (row.some(c => c.trim() !== "")) rows.push(row);
+        row = [];
+      } else {
+        field += ch;
+      }
+    }
+    if (field !== "" || row.length > 0) {
+      row.push(field);
+      if (row.some(c => c.trim() !== "")) rows.push(row);
+    }
+    return rows;
+  }
+
+  function exportCardsLocal(state, format, deckId) {
+    const cards = deckId && deckId !== "all"
+      ? state.cards.filter(c => c.deck_id === deckId)
+      : state.cards;
+
+    if (format === "json") {
+      return JSON.stringify({
+        schema_version: "lexiglass-backup-v3",
+        deck_id: deckId && deckId !== "all" ? deckId : null,
+        cards
+      }, null, 2);
+    }
+    if (format === "csv") {
+      const lines = ["deck_id,group_name,kind,front,back,pos,phonetic,note,tags,starred"];
+      for (const c of cards) {
+        lines.push([
+          c.deck_id, c.group_name || "", c.kind || "vocab", c.front, c.back,
+          c.pos || "", c.phonetic || "", c.note || "", (c.tags || []).join(";"),
+          c.starred ? "true" : "false"
+        ].map(escapeCsvCell).join(","));
+      }
+      return lines.join("\n") + "\n";
+    }
+    // Anki TSV
+    const out = ["#separator:tab", "#html:true", "#columns:Front\tBack\tTags"];
+    for (const c of cards) {
+      const f = String(c.front || "").replace(/\t/g, "    ").replace(/\r?\n/g, "<br>");
+      let bRaw = c.back || "";
+      if (c.pos) bRaw = `[${c.pos}] ${bRaw}`;
+      if (c.note) bRaw += `\n${c.note}`;
+      const b = bRaw.replace(/\t/g, "    ").replace(/\r?\n/g, "<br>");
+      const tags = [...(c.tags || []).map(t => t.replace(/\s+/g, "_"))];
+      if (c.starred && !tags.includes("starred")) tags.push("starred");
+      out.push(`${f}\t${b}\t${tags.join(" ")}`);
+    }
+    return out.join("\n") + "\n";
+  }
+
+  function importCardsLocal(state, format, defaultDeckId, payload, overwrite) {
+    let incoming = [];
+    if (format === "json") {
+      const parsed = JSON.parse(payload.replace(/^\uFEFF/, ""));
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.cards) ? parsed.cards : null;
+      if (!list) throw new Error("JSON 备份格式无效");
+      incoming = list.map(c => ensureCardDefaults({ ...c, deck_id: c.deck_id || defaultDeckId }));
+    } else if (format === "csv") {
+      const rows = parseCsvRows(payload);
+      if (!rows.length) throw new Error("CSV 内容为空");
+      const headers = rows[0].map(h => h.trim().toLowerCase());
+      const hasHeader = headers.includes("front") || headers.includes("back") || headers.includes("word");
+      const dataRows = hasHeader ? rows.slice(1) : rows;
+      const idx = (name) => headers.indexOf(name);
+      for (const r of dataRows) {
+        const front = (hasHeader ? r[idx("front") >= 0 ? idx("front") : idx("word")] : r[0] || "").trim();
+        const back = (hasHeader ? r[idx("back") >= 0 ? idx("back") : idx("meaning")] : r[1] || "").trim();
+        if (!front || !back) continue;
+        const deckId = (hasHeader && idx("deck_id") >= 0 ? r[idx("deck_id")] : "").trim() || defaultDeckId;
+        incoming.push(ensureCardDefaults({
+          id: "imp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
+          deck_id: deckId,
+          group_name: (hasHeader && idx("group_name") >= 0 ? r[idx("group_name")] : "").trim() || "导入词卡",
+          kind: (hasHeader && idx("kind") >= 0 ? r[idx("kind")] : "vocab").trim() || "vocab",
+          front,
+          back,
+          pos: (hasHeader && idx("pos") >= 0 ? r[idx("pos")] : (!hasHeader ? r[2] : ""))?.trim() || null,
+          note: (hasHeader && idx("note") >= 0 ? r[idx("note")] : (!hasHeader ? r[3] : ""))?.trim() || null,
+          tags: hasHeader && idx("tags") >= 0 && r[idx("tags")] ? r[idx("tags")].split(/[;\s]+/).filter(Boolean) : [],
+          starred: hasHeader && idx("starred") >= 0 && ["true", "1", "yes", "★"].includes((r[idx("starred")] || "").trim().toLowerCase()),
+          status: "new"
+        }));
+      }
+    } else {
+      // Anki TSV
+      const lines = payload.replace(/^\uFEFF/, "").split(/\r?\n/);
+      for (const raw of lines) {
+        if (!raw.trim() || raw.startsWith("#")) continue;
+        const cols = raw.split("\t");
+        if (cols.length < 2) continue;
+        const front = cols[0].replace(/<br\s*\/?>/gi, "\n").trim();
+        const back = cols[1].replace(/<br\s*\/?>/gi, "\n").trim();
+        if (!front || !back) continue;
+        const tags = (cols[2] || "").split(/\s+/).filter(Boolean);
+        incoming.push(ensureCardDefaults({
+          id: "imp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
+          deck_id: defaultDeckId,
+          group_name: "Anki导入",
+          kind: "vocab",
+          front,
+          back,
+          tags,
+          starred: tags.some(t => t.toLowerCase() === "starred"),
+          status: "new"
+        }));
+      }
+      if (!incoming.length) throw new Error("未解析到有效的 Anki TSV 卡片（每行需以 Tab 分隔）");
+    }
+
+    const indexMap = new Map();
+    state.cards.forEach((c, i) => indexMap.set(`${c.deck_id}::${(c.front || "").trim().toLowerCase()}`, i));
+    let imported = 0;
+    let updated = 0;
+    let skipped_duplicates = 0;
+
+    for (const card of incoming) {
+      const key = `${card.deck_id}::${card.front.trim().toLowerCase()}`;
+      if (indexMap.has(key)) {
+        if (overwrite) {
+          const old = state.cards[indexMap.get(key)];
+          old.back = card.back;
+          if (card.pos) old.pos = card.pos;
+          if (card.note) old.note = card.note;
+          if (card.tags && card.tags.length) old.tags = card.tags;
+          old.starred = old.starred || card.starred;
+          updated++;
+        } else {
+          skipped_duplicates++;
+        }
+      } else {
+        indexMap.set(key, state.cards.length);
+        state.cards.push(card);
+        imported++;
+      }
+    }
+    return { format, imported, updated, skipped_duplicates, total_cards_after: state.cards.length };
+  }
+
   let appState = loadAppState();
   let currentDeckId = "cet6-core";
   let currentGroup = "第1组";
@@ -72,11 +567,10 @@
   let maskWord = false;
   let tickerIndex = 0;
 
-  // 获取当前筛选后的卡片列表
   function getFilteredCards() {
     if (currentDeckId === "quick-jot-deck") {
       const jotCards = appState.cards.filter(c => c.deck_id === "quick-jot-deck");
-      const virtualFromJots = (appState.quick_jots || []).map((j, idx) => ({
+      const virtualFromJots = (appState.quick_jots || []).map(j => ({
         id: j.id,
         deck_id: "quick-jot-deck",
         group_name: j.tag || "随手记",
@@ -102,7 +596,6 @@
     });
   }
 
-  // 语音朗读 (Web Speech API)
   function speakWord(text) {
     if (!("speechSynthesis" in window) || !text) return;
     window.speechSynthesis.cancel();
@@ -113,7 +606,15 @@
     window.speechSynthesis.speak(utter);
   }
 
-  // 渲染左侧卡组与统计
+  function renderSchedulerControls() {
+    const sched = appState.scheduler || "fsrs";
+    document.querySelectorAll("#schedulerToggle .sched-opt").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.sched === sched);
+    });
+    const sel = document.getElementById("settingsSchedulerSelect");
+    if (sel) sel.value = sched;
+  }
+
   function renderSidebar() {
     const container = document.getElementById("deckListContainer");
     container.innerHTML = appState.decks.map(d => {
@@ -142,32 +643,27 @@
       });
     });
 
-    // 更新统计面板
     document.getElementById("statTodayCount").textContent = appState.daily_reviewed_count || 0;
     document.getElementById("statMasteredCount").textContent = appState.cards.filter(c => c.status === "mastered").length;
     document.getElementById("statStarredCount").textContent = appState.cards.filter(c => c.starred).length;
     document.getElementById("statJotCount").textContent = (appState.quick_jots || []).length;
   }
 
-  // 填充组别下拉框（如 第1组 ～ 第50组）
   function populateGroupSelect() {
     const select = document.getElementById("groupSelect");
     const deckCards = appState.cards.filter(c => c.deck_id === currentDeckId);
     const groups = [];
     deckCards.forEach(c => {
-      if (c.group_name && !groups.includes(c.group_name)) {
-        groups.push(c.group_name);
-      }
+      if (c.group_name && !groups.includes(c.group_name)) groups.push(c.group_name);
     });
 
-    const optionsHtml = [
+    select.innerHTML = [
       `<option value="all">全部组别 (${deckCards.length})</option>`,
       ...groups.map(g => {
         const cnt = deckCards.filter(c => c.group_name === g).length;
         return `<option value="${g}">${g} (${cnt}词)</option>`;
       })
     ].join("");
-    select.innerHTML = optionsHtml;
 
     if (groups.length > 0 && currentDeckId === "cet6-core" && groups.includes("第1组")) {
       currentGroup = "第1组";
@@ -178,7 +674,6 @@
     }
   }
 
-  // 渲染 3D 琉璃闪卡
   function renderFlashcard() {
     const list = getFilteredCards();
     const cardEl = document.getElementById("mainFlashcard");
@@ -200,8 +695,7 @@
     document.getElementById("cardPosBadge").textContent = card.pos || "card";
     document.getElementById("cardBackPosBadge").textContent = card.pos || "card";
 
-    const starBadge = document.getElementById("cardStarBadge");
-    starBadge.style.display = card.starred ? "inline-block" : "none";
+    document.getElementById("cardStarBadge").style.display = card.starred ? "inline-block" : "none";
 
     const frontText = document.getElementById("cardFrontText");
     frontText.textContent = card.front;
@@ -222,9 +716,29 @@
     document.getElementById("cardProgressText").textContent = `${currentIndex + 1} / ${list.length}`;
     document.getElementById("cardStatusText").textContent = statusMap[card.status] || "新卡片";
     document.getElementById("cardIntervalBadge").textContent = card.interval > 0 ? `下次复习: ${card.interval}天后` : "今日首次学习";
+
+    const sched = appState.scheduler || "fsrs";
+    const footerEl = document.getElementById("cardSchedulerFooter");
+    if (footerEl) {
+      if (sched === "fsrs") {
+        const sVal = Number(card.stability || 0).toFixed(1);
+        const dVal = Number(card.difficulty || 0).toFixed(1);
+        footerEl.textContent = card.stability > 0
+          ? `FSRS-5 调度 · S=${sVal}d · D=${dVal} · R=${Math.round((card.retrievability || 1) * 100)}%`
+          : "FSRS-5 自适应记忆调度";
+      } else {
+        footerEl.textContent = `SM-2 艾宾浩斯调度 · EF=${Number(card.ease_factor || 2.5).toFixed(2)}`;
+      }
+    }
+
+    // 动态更新四档按钮预测间隔
+    const prev = previewIntervalsLocal(card, sched);
+    document.getElementById("rateSub1").textContent = formatDaysLabel(prev.again_days, "立即重现");
+    document.getElementById("rateSub2").textContent = formatDaysLabel(prev.hard_days, "1天后");
+    document.getElementById("rateSub3").textContent = formatDaysLabel(prev.good_days, "3天后");
+    document.getElementById("rateSub4").textContent = formatDaysLabel(prev.easy_days, "已掌握");
   }
 
-  // 渲染听写模式
   function renderDictation() {
     const list = getFilteredCards();
     if (!list.length) return;
@@ -234,7 +748,6 @@
     document.getElementById("dictFeedback").innerHTML = "";
   }
 
-  // 渲染瀑布流词表模式
   function renderGridTable() {
     const list = getFilteredCards();
     const tbody = document.getElementById("vocabTableBody");
@@ -243,6 +756,8 @@
         ? `<span style="color:var(--accent-emerald);">✅ 已掌握</span>`
         : c.status === "learning"
         ? `<span style="color:var(--accent-rose);">🔥 待复习</span>`
+        : c.status === "review"
+        ? `<span style="color:var(--accent-cyan);">⏳ 巩固中</span>`
         : `<span style="color:var(--text-muted);">未背</span>`;
       return `
         <tr>
@@ -258,9 +773,68 @@
     }).join("");
   }
 
+  async function renderAnalytics() {
+    let data;
+    if (isTauri) {
+      try {
+        data = await window.__TAURI__.core.invoke("get_study_analytics");
+      } catch (_e) {
+        data = computeAnalyticsLocal(appState);
+      }
+    } else {
+      data = computeAnalyticsLocal(appState);
+    }
+
+    document.getElementById("anCurrentStreak").textContent = `${data.current_streak} 天`;
+    document.getElementById("anLongestStreak").textContent = `${data.longest_streak} 天`;
+    document.getElementById("anRetentionRate").textContent = `${data.retention_30d}% / ${data.retention_rate}%`;
+    document.getElementById("anDueToday").textContent = String(data.due_today_total);
+    document.getElementById("anHeatmapSummary").textContent =
+      `近 365 天累计复习 ${data.total_reviews} 次 · 今日已完成 ${data.today_reviews} 次`;
+    document.getElementById("anSchedulerBadge").textContent =
+      (data.scheduler || appState.scheduler) === "sm2" ? "SM-2" : "FSRS-5";
+
+    const hmGrid = document.getElementById("heatmapGrid");
+    hmGrid.innerHTML = (data.heatmap_365 || []).map(day =>
+      `<span class="hm-cell lvl-${day.level}" title="${day.date}: ${day.count} 次复习"></span>`
+    ).join("");
+
+    const maxDue = Math.max(1, ...(data.forecast_7d || []).map(f => f.due_count));
+    document.getElementById("forecastBars").innerHTML = (data.forecast_7d || []).map((f, idx) => {
+      const h = Math.max(6, Math.round((f.due_count / maxDue) * 100));
+      const label = idx === 0 ? "今日" : f.date.slice(5);
+      return `
+        <div class="forecast-col" title="${f.date}: 待复习 ${f.due_count} 张">
+          <span class="forecast-count">${f.due_count}</span>
+          <div class="forecast-bar" style="height:${h}px;"></div>
+          <span class="forecast-day">${label}</span>
+        </div>
+      `;
+    }).join("");
+
+    document.getElementById("deckMasteryList").innerHTML = (data.deck_mastery || []).map(dm => {
+      const total = Math.max(1, dm.total);
+      const pM = (dm.mastered_count / total) * 100;
+      const pR = (dm.review_count / total) * 100;
+      const pL = (dm.learning_count / total) * 100;
+      return `
+        <div class="deck-mastery-item">
+          <div class="deck-mastery-head">
+            <span>${dm.deck_name}</span>
+            <span style="font-family:var(--font-mono); color:var(--text-secondary);">掌握 ${dm.mastery_pct}% · 待复习 ${dm.due_today} / 共 ${dm.total}</span>
+          </div>
+          <div class="deck-mastery-bar">
+            <div class="seg-mastered" style="width:${pM.toFixed(1)}%;" title="已掌握 ${dm.mastered_count}"></div>
+            <div class="seg-review" style="width:${pR.toFixed(1)}%;" title="巩固中 ${dm.review_count}"></div>
+            <div class="seg-learning" style="width:${pL.toFixed(1)}%;" title="待强化 ${dm.learning_count}"></div>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
   window.__speakCard = speakWord;
 
-  // 渲染右下角内嵌「随手记」气泡组件
   function renderCornerBubble() {
     const jots = appState.quick_jots || [];
     document.getElementById("jotTotalBadge").textContent = `${jots.length} 条记录`;
@@ -279,7 +853,6 @@
       </div>
     `).join("");
 
-    // 更新胶囊轮播词
     const pool = appState.cards.filter(c => c.starred);
     if (pool.length > 0) {
       const item = pool[tickerIndex % pool.length];
@@ -298,7 +871,7 @@
   window.__promoteJot = function (jotId) {
     const jot = (appState.quick_jots || []).find(j => j.id === jotId);
     if (!jot) return;
-    appState.cards.unshift({
+    appState.cards.unshift(ensureCardDefaults({
       id: "promoted-" + Date.now(),
       deck_id: "quick-jot-deck",
       group_name: "随手记精选",
@@ -307,63 +880,103 @@
       back: jot.translation,
       pos: jot.tag || "随手记",
       starred: true,
-      status: "new",
-      interval: 0,
-      ease_factor: 2.5,
-      repetitions: 0
-    });
+      status: "new"
+    }));
     saveAppState(appState);
     renderAll();
   };
 
   function renderAll() {
+    renderSchedulerControls();
     renderSidebar();
     renderFlashcard();
     renderDictation();
     renderGridTable();
     renderCornerBubble();
+    if (currentMode === "analytics") {
+      renderAnalytics();
+    }
   }
 
-  // 艾宾浩斯评分处理
-  function handleRateCard(grade) {
+  async function switchScheduler(nextSched) {
+    appState.scheduler = nextSched === "sm2" ? "sm2" : "fsrs";
+    if (isTauri) {
+      try {
+        const rustState = await window.__TAURI__.core.invoke("set_scheduler", { scheduler: appState.scheduler });
+        if (rustState && rustState.scheduler) appState.scheduler = rustState.scheduler;
+      } catch (_e) {
+        // fallback already set
+      }
+    }
+    saveAppState(appState);
+    renderAll();
+  }
+
+  async function handleRateCard(grade) {
     const list = getFilteredCards();
     if (!list.length) return;
     const current = list[currentIndex];
     const target = appState.cards.find(c => c.id === current.id);
+    const today = todayIso();
+
     if (target) {
-      if (grade === 1) {
-        target.status = "learning";
-        target.interval = 0;
-        target.repetitions = 0;
-      } else if (grade === 2) {
-        target.status = "learning";
-        target.interval = 1;
-      } else if (grade === 3) {
-        target.status = "review";
-        target.repetitions = (target.repetitions || 0) + 1;
-        target.interval = target.repetitions === 1 ? 3 : 7;
-      } else if (grade === 4) {
-        target.status = "mastered";
-        target.interval = 15;
+      if (isTauri) {
+        try {
+          const next = await window.__TAURI__.core.invoke("review_card", { cardId: target.id, grade });
+          const updated = (next.cards || []).find(c => c.id === target.id);
+          if (updated) Object.assign(target, updated);
+          appState.daily_reviewed_count = next.daily_reviewed_count;
+          appState.streak_days = next.streak_days;
+          appState.review_logs = next.review_logs || appState.review_logs;
+        } catch (_e) {
+          if (appState.scheduler === "sm2") applySm2Local(target, grade, today);
+          else applyFsrsLocal(target, grade, today);
+          appState.daily_reviewed_count = (appState.daily_reviewed_count || 0) + 1;
+          appState.review_logs.push({ date: today, card_id: target.id, deck_id: target.deck_id, grade, scheduler: appState.scheduler });
+        }
+      } else {
+        if (appState.last_study_date !== today) {
+          appState.daily_reviewed_count = 0;
+          appState.last_study_date = today;
+        }
+        if (appState.scheduler === "sm2") applySm2Local(target, grade, today);
+        else applyFsrsLocal(target, grade, today);
+        appState.daily_reviewed_count = (appState.daily_reviewed_count || 0) + 1;
+        appState.review_logs.push({
+          date: today,
+          card_id: target.id,
+          deck_id: target.deck_id,
+          grade,
+          scheduler: appState.scheduler || "fsrs"
+        });
       }
-      appState.daily_reviewed_count = (appState.daily_reviewed_count || 0) + 1;
       saveAppState(appState);
     }
+
     isFlipped = false;
     currentIndex = (currentIndex + 1) % list.length;
     renderAll();
   }
 
-  // 绑定主界面事件
+  function triggerDownload(filename, text, mime) {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
   function bindEvents() {
-    // 翻转卡片
     document.getElementById("mainFlashcard").addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
       isFlipped = !isFlipped;
       renderFlashcard();
     });
 
-    // 发音与标星
     document.getElementById("speakWordBtn").addEventListener("click", (e) => {
       e.stopPropagation();
       const list = getFilteredCards();
@@ -381,12 +994,12 @@
       const target = appState.cards.find(c => c.id === list[currentIndex].id);
       if (target) {
         target.starred = !target.starred;
+        if (isTauri) window.__TAURI__.core.invoke("toggle_star_card", { cardId: target.id }).catch(() => {});
         saveAppState(appState);
         renderAll();
       }
     });
 
-    // 上一张 / 下一张 / 评分按钮
     document.getElementById("prevCardBtn").addEventListener("click", () => {
       const list = getFilteredCards();
       if (!list.length) return;
@@ -405,7 +1018,16 @@
       btn.addEventListener("click", () => handleRateCard(Number(btn.dataset.grade)));
     });
 
-    // 模式切换 (3D闪卡 / 听写 / 词表)
+    // 调度算法切换（顶部胶囊 + 设置弹窗）
+    document.querySelectorAll("#schedulerToggle .sched-opt").forEach(btn => {
+      btn.addEventListener("click", () => switchScheduler(btn.dataset.sched));
+    });
+    const schedSelect = document.getElementById("settingsSchedulerSelect");
+    if (schedSelect) {
+      schedSelect.addEventListener("change", (e) => switchScheduler(e.target.value));
+    }
+
+    // 模式切换 (3D闪卡 / 听写 / 词表 / 热力图与分析)
     document.querySelectorAll(".mode-tab").forEach(tab => {
       tab.addEventListener("click", () => {
         document.querySelectorAll(".mode-tab").forEach(t => t.classList.remove("active"));
@@ -414,11 +1036,11 @@
         document.getElementById("flashcardPanel").style.display = currentMode === "flashcard" ? "flex" : "none";
         document.getElementById("dictationPanel").classList.toggle("active", currentMode === "dictation");
         document.getElementById("gridPanel").classList.toggle("active", currentMode === "grid");
+        document.getElementById("analyticsPanel").classList.toggle("active", currentMode === "analytics");
         renderAll();
       });
     });
 
-    // 组别与过滤切换
     document.getElementById("groupSelect").addEventListener("change", (e) => {
       currentGroup = e.target.value;
       currentIndex = 0;
@@ -440,7 +1062,6 @@
       }
     });
 
-    // 听写拼写模式校验
     document.getElementById("dictSpeakBtn").addEventListener("click", () => {
       const list = getFilteredCards();
       if (list[currentIndex]) speakWord(list[currentIndex].front);
@@ -473,7 +1094,6 @@
       }
     });
 
-    // 词表遮挡自测
     document.getElementById("maskMeaningBtn").addEventListener("click", () => {
       maskMeaning = !maskMeaning;
       renderGridTable();
@@ -505,7 +1125,6 @@
       }
     });
 
-    // 随手记输入时自动匹配四六级词库释义
     document.getElementById("jotWordInput").addEventListener("input", (e) => {
       const val = e.target.value.trim().toLowerCase();
       if (!val) return;
@@ -545,7 +1164,6 @@
     document.getElementById("jotWordInput").addEventListener("keydown", e => { if (e.key === "Enter") submitQuickJot(); });
     document.getElementById("jotTransInput").addEventListener("keydown", e => { if (e.key === "Enter") submitQuickJot(); });
 
-    // 弹出大屏右下角独立「随手记」气泡窗口
     function openStandaloneCornerBubble() {
       if (isTauri) {
         window.__TAURI__.core.invoke("toggle_bubble_window").catch(() => {});
@@ -624,7 +1242,7 @@
       const back = document.getElementById("newCardBack").value.trim();
       const note = document.getElementById("newCardNote").value.trim();
       if (!front || !back) return;
-      appState.cards.unshift({
+      appState.cards.unshift(ensureCardDefaults({
         id: "user-" + Date.now(),
         deck_id: deckId,
         group_name: "自建卡片",
@@ -634,11 +1252,8 @@
         pos,
         note: note || undefined,
         starred: true,
-        status: "new",
-        interval: 0,
-        ease_factor: 2.5,
-        repetitions: 0
-      });
+        status: "new"
+      }));
       saveAppState(appState);
       document.getElementById("newCardFront").value = "";
       document.getElementById("newCardBack").value = "";
@@ -647,6 +1262,102 @@
       currentDeckId = deckId;
       populateGroupSelect();
       renderAll();
+    });
+
+    // ===== 导入 / 导出中心模态框 =====
+    const ioModal = document.getElementById("ioModal");
+    const ioStatusEl = document.getElementById("ioStatusMsg");
+    function setIoStatus(msg, isError = false) {
+      ioStatusEl.style.color = isError ? "var(--accent-rose)" : "var(--accent-emerald)";
+      ioStatusEl.textContent = msg;
+    }
+
+    document.getElementById("openIoModalBtn").addEventListener("click", () => {
+      const expSel = document.getElementById("exportDeckSelect");
+      const impSel = document.getElementById("importDeckSelect");
+      const deckOpts = appState.decks.map(d => `<option value="${d.id}">${d.icon} ${d.name}</option>`).join("");
+      expSel.innerHTML = `<option value="all">📦 全部卡组 (${appState.cards.length} 张)</option>` + deckOpts;
+      expSel.value = currentDeckId;
+      impSel.innerHTML = deckOpts;
+      impSel.value = currentDeckId;
+      ioStatusEl.style.color = "var(--text-secondary)";
+      ioStatusEl.textContent = "支持 JSON 完整备份、RFC 4180 CSV（含逗号/引号/换行转义）及 Anki TSV 制表符双向互通。";
+      ioModal.classList.add("show");
+    });
+    document.getElementById("closeIoModalBtn").addEventListener("click", () => ioModal.classList.remove("show"));
+
+    document.getElementById("runExportBtn").addEventListener("click", async () => {
+      const deckId = document.getElementById("exportDeckSelect").value;
+      const format = document.getElementById("exportFormatSelect").value;
+      try {
+        let output;
+        if (isTauri) {
+          output = await window.__TAURI__.core.invoke("export_cards", {
+            format,
+            deckId: deckId === "all" ? null : deckId
+          });
+        } else {
+          output = exportCardsLocal(appState, format, deckId);
+        }
+        const ext = format === "json" ? "json" : format === "csv" ? "csv" : "tsv";
+        const mime = format === "json" ? "application/json;charset=utf-8" : "text/plain;charset=utf-8";
+        const filename = `lexiglass_${deckId}_${todayIso()}.${ext}`;
+        triggerDownload(filename, format === "csv" ? "\uFEFF" + output : output, mime);
+        setIoStatus(`✅ 已导出 ${filename}（${output.length} 字符）`);
+      } catch (err) {
+        setIoStatus(`❌ 导出失败：${err}`, true);
+      }
+    });
+
+    const importFileInput = document.getElementById("importFileInput");
+    document.getElementById("pickImportFileBtn").addEventListener("click", () => importFileInput.click());
+    importFileInput.addEventListener("change", async (e) => {
+      const file = (e.target.files || [])[0];
+      if (!file) return;
+      const lower = file.name.toLowerCase();
+      const fmtSel = document.getElementById("importFormatSelect");
+      if (lower.endsWith(".json")) fmtSel.value = "json";
+      else if (lower.endsWith(".tsv") || lower.endsWith(".txt")) fmtSel.value = "anki_tsv";
+      else fmtSel.value = "csv";
+      document.getElementById("importPayloadInput").value = await file.text();
+      setIoStatus(`已加载文件「${file.name}」，点击「✅ 执行导入」即可合并去重。`);
+      importFileInput.value = "";
+    });
+
+    document.getElementById("runImportBtn").addEventListener("click", async () => {
+      const deckId = document.getElementById("importDeckSelect").value;
+      const format = document.getElementById("importFormatSelect").value;
+      const payload = document.getElementById("importPayloadInput").value.trim();
+      const overwrite = document.getElementById("importOverwriteCheck").checked;
+      if (!payload) {
+        setIoStatus("请先选择导入文件或粘贴卡片数据", true);
+        return;
+      }
+      try {
+        let report;
+        if (isTauri) {
+          report = await window.__TAURI__.core.invoke("import_cards", {
+            format,
+            deckId,
+            payload,
+            overwriteDuplicates: overwrite
+          });
+          const refreshed = await window.__TAURI__.core.invoke("get_app_state");
+          if (refreshed && Array.isArray(refreshed.cards)) {
+            appState.cards = refreshed.cards.map(ensureCardDefaults);
+          }
+        } else {
+          report = importCardsLocal(appState, format, deckId, payload, overwrite);
+        }
+        saveAppState(appState);
+        populateGroupSelect();
+        renderAll();
+        setIoStatus(
+          `✅ 导入完成（${report.format}）：新增 ${report.imported} 张 · 更新 ${report.updated} 张 · 跳过重复 ${report.skipped_duplicates} 张（总计 ${report.total_cards_after} 张）`
+        );
+      } catch (err) {
+        setIoStatus(`❌ 导入失败：${err.message || err}`, true);
+      }
     });
 
     // Obsidian 词库目录设置与同步模态框
@@ -670,20 +1381,18 @@
 
     function parseObsidianMarkdownText(content, deckId, defaultTag) {
       const cards = [];
-      let currentGroup = "第1组";
+      let currentGroupName = "第1组";
       let inVocabGroups = false;
       let index = 0;
 
       for (const rawLine of content.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (line.startsWith("## 第") && line.includes("组")) {
-          currentGroup = line.replace(/^#+/, "").trim();
+          currentGroupName = line.replace(/^#+/, "").trim();
           inVocabGroups = true;
           continue;
         }
-        if (line.startsWith("# 一、") || line.startsWith("### 📋")) {
-          break;
-        }
+        if (line.startsWith("# 一、") || line.startsWith("### 📋")) break;
         if (!inVocabGroups || !line.startsWith("|")) continue;
 
         const cols = line.replace(/^\|+|\|+$/g, "").split("|").map(c => c.trim());
@@ -696,21 +1405,18 @@
         if (!cleanWord) continue;
 
         index += 1;
-        cards.push({
+        cards.push(ensureCardDefaults({
           id: `${deckId}-${index}`,
           deck_id: deckId,
-          group_name: currentGroup,
+          group_name: currentGroupName,
           kind: "vocab",
           front: cleanWord,
           back: meaning,
           pos,
-          tags: [defaultTag, currentGroup],
+          tags: [defaultTag, currentGroupName],
           starred,
-          status: "new",
-          interval: 0,
-          ease_factor: 2.5,
-          repetitions: 0
-        });
+          status: "new"
+        }));
       }
       return cards;
     }
@@ -726,12 +1432,13 @@
         return true;
       });
       const toMerge = freshCards.filter(c => c.deck_id === "cet6-core" || c.deck_id === "cet4-core");
-      appState.cards.push(...toMerge);
+      appState.cards.push(...toMerge.map(ensureCardDefaults));
       return toMerge.length;
     }
 
     document.getElementById("openSettingsModalBtn").addEventListener("click", () => {
       vaultInput.value = appState.obsidian_vault_path || "";
+      renderSchedulerControls();
       updateVaultSettingsStatus();
       settingsModal.classList.add("show");
     });
@@ -743,9 +1450,7 @@
       if (!files.length) return;
       const firstRel = files[0].webkitRelativePath || files[0].name;
       const folderName = firstRel.includes("/") ? firstRel.split("/")[0] : firstRel;
-      if (!vaultInput.value.trim()) {
-        vaultInput.value = folderName;
-      }
+      if (!vaultInput.value.trim()) vaultInput.value = folderName;
 
       const cet6File = files.find(f => f.name === "六级单词.md");
       const cet4File = files.find(f => f.name === "四级单词.md");
@@ -755,12 +1460,8 @@
       }
 
       const parsed = [];
-      if (cet6File) {
-        parsed.push(...parseObsidianMarkdownText(await cet6File.text(), "cet6-core", "CET6"));
-      }
-      if (cet4File) {
-        parsed.push(...parseObsidianMarkdownText(await cet4File.text(), "cet4-core", "CET4"));
-      }
+      if (cet6File) parsed.push(...parseObsidianMarkdownText(await cet6File.text(), "cet6-core", "CET6"));
+      if (cet4File) parsed.push(...parseObsidianMarkdownText(await cet4File.text(), "cet4-core", "CET4"));
       const mergedCount = mergeSyncedDeckCards(parsed);
       appState.obsidian_vault_path = vaultInput.value.trim() || folderName;
       saveAppState(appState);
@@ -816,10 +1517,18 @@
 
     if (isTauri) {
       window.__TAURI__.core.invoke("get_app_state").then((rustState) => {
-        if (rustState && rustState.obsidian_vault_path && !appState.obsidian_vault_path) {
+        if (!rustState) return;
+        if (rustState.obsidian_vault_path && !appState.obsidian_vault_path) {
           appState.obsidian_vault_path = rustState.obsidian_vault_path;
-          saveAppState(appState, false);
         }
+        if (rustState.scheduler) {
+          appState.scheduler = rustState.scheduler;
+        }
+        if (Array.isArray(rustState.review_logs) && rustState.review_logs.length > appState.review_logs.length) {
+          appState.review_logs = rustState.review_logs;
+        }
+        saveAppState(appState, false);
+        renderAll();
       }).catch(() => {});
     }
 
@@ -839,6 +1548,7 @@
         cmdModal.classList.remove("show");
         addModal.classList.remove("show");
         settingsModal.classList.remove("show");
+        ioModal.classList.remove("show");
         popover.classList.remove("open");
         return;
       }
@@ -861,7 +1571,6 @@
       }
     });
 
-    // 角落胶囊每 10 秒温和轮播一个重点词
     setInterval(() => {
       tickerIndex++;
       renderCornerBubble();

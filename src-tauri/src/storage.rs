@@ -1,8 +1,11 @@
+use crate::analytics::record_review_event;
+use crate::fsrs::{apply_fsrs_review_on_date, preview_fsrs_intervals, FsrsParams};
 use crate::models::{
-    AppStateData, CardKind, Deck, MasteryStatus, MemoryCard, QuickJotItem, ReviewGrade,
+    AppStateData, CardKind, Deck, IntervalPreview, MasteryStatus, MemoryCard, QuickJotItem,
+    ReviewGrade, SchedulerKind,
 };
 use crate::obsidian_sync::{parse_obsidian_vocab_markdown, resolve_vault_dir};
-use chrono::{Duration, Local};
+use chrono::{Duration, Local, NaiveDate};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,10 +41,13 @@ impl StorageEngine {
         fs::write(&self.state_file, json).map_err(|e| format!("保存状态文件失败: {}", e))
     }
 
-    /// 执行 SM-2 艾宾浩斯记忆间隔更新
-    pub fn apply_sm2_review(card: &mut MemoryCard, grade: ReviewGrade) {
+    /// 执行 SM-2 艾宾浩斯记忆间隔更新（指定日期版，便于确定性测试）
+    pub fn apply_sm2_review_on_date(card: &mut MemoryCard, grade: ReviewGrade, today: NaiveDate) {
         let quality = grade as u8;
         if quality < 3 {
+            if quality == 1 {
+                card.lapses += 1;
+            }
             card.repetitions = 0;
             card.interval = if quality == 1 { 0 } else { 1 };
             card.status = MasteryStatus::Learning;
@@ -64,8 +70,71 @@ impl StorageEngine {
         card.ease_factor =
             (card.ease_factor + (0.1 - (5.0 - q) * (0.08 + (5.0 - q) * 0.02))).max(1.3);
 
-        let next_date = Local::now() + Duration::days(card.interval as i64);
+        card.scheduled_days = card.interval;
+        card.last_review = Some(today.format("%Y-%m-%d").to_string());
+        let next_date = today + Duration::days(card.interval as i64);
         card.next_review = Some(next_date.format("%Y-%m-%d").to_string());
+    }
+
+    /// 执行 SM-2 艾宾浩斯记忆间隔更新
+    pub fn apply_sm2_review(card: &mut MemoryCard, grade: ReviewGrade) {
+        Self::apply_sm2_review_on_date(card, grade, Local::now().date_naive());
+    }
+
+    /// 统一按用户选择的调度器（FSRS-5 或 SM-2）更新卡片并记录每日学习流水
+    pub fn apply_review_with_scheduler(
+        state: &mut AppStateData,
+        card_id: &str,
+        grade: ReviewGrade,
+        today: NaiveDate,
+    ) -> bool {
+        let scheduler = state.scheduler;
+        let mut reviewed_deck_id: Option<String> = None;
+
+        if let Some(card) = state.cards.iter_mut().find(|c| c.id == card_id) {
+            match scheduler {
+                SchedulerKind::Fsrs => {
+                    let params = FsrsParams::default();
+                    apply_fsrs_review_on_date(card, grade, today, &params);
+                }
+                SchedulerKind::Sm2 => {
+                    Self::apply_sm2_review_on_date(card, grade, today);
+                }
+            }
+            reviewed_deck_id = Some(card.deck_id.clone());
+        }
+
+        if let Some(deck_id) = reviewed_deck_id {
+            record_review_event(state, card_id, &deck_id, grade as u8, today);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 无副作用预览当前调度器下四个档位的下次复习间隔天数
+    pub fn preview_intervals(
+        card: &MemoryCard,
+        scheduler: SchedulerKind,
+        today: NaiveDate,
+    ) -> IntervalPreview {
+        match scheduler {
+            SchedulerKind::Fsrs => preview_fsrs_intervals(card, today),
+            SchedulerKind::Sm2 => {
+                let sim = |g: ReviewGrade| -> u32 {
+                    let mut clone = card.clone();
+                    Self::apply_sm2_review_on_date(&mut clone, g, today);
+                    clone.interval
+                };
+                IntervalPreview {
+                    scheduler: SchedulerKind::Sm2,
+                    again_days: sim(ReviewGrade::Again),
+                    hard_days: sim(ReviewGrade::Hard),
+                    good_days: sim(ReviewGrade::Good),
+                    easy_days: sim(ReviewGrade::Easy),
+                }
+            }
+        }
     }
 
     pub fn default_initial_state() -> AppStateData {
@@ -140,6 +209,13 @@ impl StorageEngine {
             ease_factor: 2.5,
             repetitions: 0,
             next_review: None,
+            stability: 0.0,
+            difficulty: 0.0,
+            elapsed_days: 0,
+            scheduled_days: 0,
+            retrievability: 1.0,
+            lapses: 0,
+            last_review: None,
         });
 
         let quick_jots = vec![
@@ -173,6 +249,8 @@ impl StorageEngine {
             streak_days: 1,
             last_study_date: Local::now().format("%Y-%m-%d").to_string(),
             obsidian_vault_path: resolved_vault,
+            scheduler: SchedulerKind::Fsrs,
+            review_logs: Vec::new(),
         }
     }
 }
@@ -200,6 +278,13 @@ mod tests {
             ease_factor: 2.5,
             repetitions: 0,
             next_review: None,
+            stability: 0.0,
+            difficulty: 0.0,
+            elapsed_days: 0,
+            scheduled_days: 0,
+            retrievability: 1.0,
+            lapses: 0,
+            last_review: None,
         }
     }
 
@@ -248,6 +333,51 @@ mod tests {
     }
 
     #[test]
+    fn v020_legacy_state_json_deserializes_with_full_backward_compatibility() {
+        let legacy_json = r#"{
+            "decks": [
+                {"id": "cet6-core", "name": "CET-6", "subtitle": "sub", "icon": "🎓", "category": "vocab"}
+            ],
+            "cards": [
+                {
+                    "id": "cet6-1",
+                    "deck_id": "cet6-core",
+                    "group_name": "第1组",
+                    "kind": "vocab",
+                    "front": "vulnerable",
+                    "back": "脆弱的",
+                    "pos": "adj.",
+                    "phonetic": null,
+                    "note": null,
+                    "tags": ["CET6"],
+                    "starred": true,
+                    "status": "review",
+                    "interval": 3,
+                    "ease_factor": 2.5,
+                    "repetitions": 2,
+                    "next_review": "2026-12-20"
+                }
+            ],
+            "quick_jots": [],
+            "daily_reviewed_count": 5,
+            "streak_days": 2,
+            "last_study_date": "2026-12-17",
+            "obsidian_vault_path": null
+        }"#;
+
+        let state: AppStateData =
+            serde_json::from_str(legacy_json).expect("v0.2.0 JSON must deserialize seamlessly");
+        assert_eq!(state.scheduler, SchedulerKind::Sm2);
+        assert!(state.review_logs.is_empty());
+        assert_eq!(state.cards.len(), 1);
+        let c = &state.cards[0];
+        assert_eq!(c.stability, 0.0);
+        assert_eq!(c.difficulty, 0.0);
+        assert_eq!(c.retrievability, 1.0);
+        assert_eq!(c.interval, 3);
+    }
+
+    #[test]
     fn default_initial_state_works_cleanly_without_vault_path() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let prev = std::env::var(VAULT_DIR_ENV_VAR).ok();
@@ -260,9 +390,34 @@ mod tests {
         }
 
         assert_eq!(state.obsidian_vault_path, None);
+        assert_eq!(state.scheduler, SchedulerKind::Fsrs);
         assert_eq!(state.decks.len(), 4);
         assert!(!state.cards.is_empty());
         assert!(state.cards.iter().any(|c| c.id == "tech-1"));
         assert!(!state.quick_jots.is_empty());
+    }
+
+    #[test]
+    fn unified_review_switches_between_fsrs_and_sm2_and_logs_reviews() {
+        let mut state = StorageEngine::default_initial_state();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+
+        // FSRS mode
+        state.scheduler = SchedulerKind::Fsrs;
+        assert!(StorageEngine::apply_review_with_scheduler(&mut state, "tech-1", ReviewGrade::Good, today));
+        assert_eq!(state.review_logs.len(), 1);
+        assert_eq!(state.review_logs[0].scheduler, SchedulerKind::Fsrs);
+        let card = state.cards.iter().find(|c| c.id == "tech-1").unwrap();
+        assert!(card.stability > 0.0);
+        assert!(card.difficulty >= 1.0);
+
+        // Switch to SM-2 and review next day
+        state.scheduler = SchedulerKind::Sm2;
+        let next_day = today + Duration::days(1);
+        assert!(StorageEngine::apply_review_with_scheduler(&mut state, "tech-1", ReviewGrade::Easy, next_day));
+        assert_eq!(state.review_logs.len(), 2);
+        assert_eq!(state.review_logs[1].scheduler, SchedulerKind::Sm2);
+        assert_eq!(state.streak_days, 2);
+        assert_eq!(state.daily_reviewed_count, 1);
     }
 }

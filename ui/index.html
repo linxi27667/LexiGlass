@@ -31,7 +31,10 @@
       </div>
 
       <div class="titlebar-actions">
-        <button class="glass-btn" id="openSettingsModalBtn" title="配置本地 Obsidian 词库目录并同步">
+        <button class="glass-btn" id="openIoModalBtn" title="导出/导入 JSON 备份、CSV 与 Anki TSV">
+          📦 导入/导出
+        </button>
+        <button class="glass-btn" id="openSettingsModalBtn" title="配置调度算法与本地 Obsidian 词库目录">
           ⚙️ 词库设置
         </button>
         <button class="glass-btn" id="openAddCardModalBtn" title="添加单词、命令或任意知识卡片">
@@ -93,9 +96,14 @@
             <button class="mode-tab active" data-mode="flashcard">🎴 3D 琉璃闪卡</button>
             <button class="mode-tab" data-mode="dictation">⌨️ 沉浸听写拼写</button>
             <button class="mode-tab" data-mode="grid">📋 词表速刷与遮挡自测</button>
+            <button class="mode-tab" data-mode="analytics">📊 热力图与分析</button>
           </div>
 
           <div class="filter-controls">
+            <div class="scheduler-pill" id="schedulerToggle" title="切换间隔重复调度算法（FSRS-5 / SM-2）">
+              <button class="sched-opt active" data-sched="fsrs">FSRS-5</button>
+              <button class="sched-opt" data-sched="sm2">SM-2</button>
+            </div>
             <select class="glass-select" id="groupSelect"></select>
             <select class="glass-select" id="filterSelect">
               <option value="all">全部卡片</option>
@@ -156,7 +164,7 @@
 
                 <div class="card-bottom-bar">
                   <span>按数字键 <span class="kbd-tag">1</span> ~ <span class="kbd-tag">4</span> 记录记忆程度</span>
-                  <span>SM-2 艾宾浩斯智能调度</span>
+                  <span id="cardSchedulerFooter">FSRS-5 智能记忆调度</span>
                 </div>
               </div>
             </div>
@@ -167,19 +175,19 @@
             <button class="glass-btn" id="prevCardBtn" style="height:52px; padding:0 16px;">⬅️ 上一张</button>
             <button class="rate-btn again" data-grade="1">
               <span class="rate-title">1 · 忘了 Again</span>
-              <span class="rate-sub">立即重现</span>
+              <span class="rate-sub" id="rateSub1">立即重现</span>
             </button>
             <button class="rate-btn hard" data-grade="2">
               <span class="rate-title">2 · 模糊 Hard</span>
-              <span class="rate-sub">1天后复习</span>
+              <span class="rate-sub" id="rateSub2">1天后</span>
             </button>
             <button class="rate-btn good" data-grade="3">
               <span class="rate-title">3 · 认识 Good</span>
-              <span class="rate-sub">3~7天复习</span>
+              <span class="rate-sub" id="rateSub3">3天后</span>
             </button>
             <button class="rate-btn easy" data-grade="4">
               <span class="rate-title">4 · 秒答 Easy</span>
-              <span class="rate-sub">标为已掌握</span>
+              <span class="rate-sub" id="rateSub4">15天后</span>
             </button>
             <button class="glass-btn" id="nextCardBtn" style="height:52px; padding:0 16px;">下一张 ➡️</button>
           </div>
@@ -220,6 +228,66 @@
               </thead>
               <tbody id="vocabTableBody"></tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- 模式 4：365 天学习热力图与记忆分析面板 -->
+        <section class="analytics-panel" id="analyticsPanel">
+          <div class="analytics-kpi-row">
+            <div class="analytics-kpi-card">
+              <div class="analytics-kpi-val" id="anCurrentStreak">0 天</div>
+              <div class="analytics-kpi-label">🔥 当前连续学习 Streak</div>
+            </div>
+            <div class="analytics-kpi-card">
+              <div class="analytics-kpi-val" id="anLongestStreak">0 天</div>
+              <div class="analytics-kpi-label">🏆 历史最长连续</div>
+            </div>
+            <div class="analytics-kpi-card">
+              <div class="analytics-kpi-val" id="anRetentionRate">100%</div>
+              <div class="analytics-kpi-label">🎯 记忆保持率 (近30天/总计)</div>
+            </div>
+            <div class="analytics-kpi-card">
+              <div class="analytics-kpi-val" id="anDueToday">0</div>
+              <div class="analytics-kpi-label">⏳ 今日待复习卡片</div>
+            </div>
+          </div>
+
+          <div class="analytics-glass-card">
+            <div class="analytics-card-head">
+              <div>
+                <div class="analytics-card-title">📅 365 天记忆热力图</div>
+                <div class="analytics-card-sub" id="anHeatmapSummary">累计复习 0 次 · 今日 0 次</div>
+              </div>
+              <div class="heatmap-legend">
+                <span>少</span>
+                <span class="hm-cell lvl-0"></span>
+                <span class="hm-cell lvl-1"></span>
+                <span class="hm-cell lvl-2"></span>
+                <span class="hm-cell lvl-3"></span>
+                <span class="hm-cell lvl-4"></span>
+                <span>多</span>
+              </div>
+            </div>
+            <div class="heatmap-scroll">
+              <div class="heatmap-grid" id="heatmapGrid"></div>
+            </div>
+          </div>
+
+          <div class="analytics-bottom-grid">
+            <div class="analytics-glass-card">
+              <div class="analytics-card-head">
+                <div class="analytics-card-title">📈 未来 7 天复习工作量预测</div>
+                <span class="pill-badge" id="anSchedulerBadge">FSRS-5</span>
+              </div>
+              <div class="forecast-bars" id="forecastBars"></div>
+            </div>
+
+            <div class="analytics-glass-card">
+              <div class="analytics-card-head">
+                <div class="analytics-card-title">📚 各卡组掌握度分布</div>
+              </div>
+              <div class="deck-mastery-list" id="deckMasteryList"></div>
+            </div>
           </div>
         </section>
       </main>
@@ -303,12 +371,22 @@
     </div>
   </div>
 
-  <!-- ===== 模态框 3：Obsidian 本地词库目录设置与同步 ===== -->
+  <!-- ===== 模态框 3：Obsidian 本地词库目录与调度器设置 ===== -->
   <div class="modal-backdrop" id="settingsModal">
     <div class="modal-glass">
       <div style="display:flex; justify-content:space-between; align-items:center;">
-        <span style="font-weight:700; font-size:15px;">⚙️ Obsidian 词库目录设置</span>
+        <span style="font-weight:700; font-size:15px;">⚙️ 词库与间隔重复引擎设置</span>
         <button class="glass-btn" id="closeSettingsModalBtn" style="height:28px;">✕</button>
+      </div>
+      <div style="padding:10px 12px; border-radius:12px; background:rgba(255,255,255,0.04); border:1px solid var(--glass-border); display:flex; align-items:center; justify-content:space-between; gap:10px;">
+        <div>
+          <div style="font-size:13px; font-weight:600; color:#fff;">间隔重复调度算法</div>
+          <div style="font-size:11.5px; color:var(--text-secondary);">FSRS-5 幂律遗忘曲线（推荐）与经典 SM-2 随时无损切换</div>
+        </div>
+        <select class="glass-select" id="settingsSchedulerSelect">
+          <option value="fsrs">FSRS-5 (现代自适应)</option>
+          <option value="sm2">SM-2 (经典艾宾浩斯)</option>
+        </select>
       </div>
       <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.6;">
         指定包含 <span class="kbd-tag">六级单词.md</span> 或 <span class="kbd-tag">四级单词.md</span> 的本地文件夹（未配置时自动使用内置 1,534 张词卡；桌面端也支持 <span class="kbd-tag">LEXIGLASS_VAULT_DIR</span> 环境变量）。
@@ -324,6 +402,55 @@
       </div>
       <div id="vaultSettingsStatus" style="font-size:12px; color:var(--text-secondary); padding:10px 12px; border-radius:10px; background:rgba(255,255,255,0.04); border:1px solid var(--glass-border); line-height:1.5;">
         当前状态：未配置外部目录（使用内置词库）
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== 模态框 4：卡组导入 / 导出中心（JSON 备份 / CSV / Anki TSV） ===== -->
+  <div class="modal-backdrop" id="ioModal">
+    <div class="modal-glass" style="width: 600px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-weight:700; font-size:15px;">📦 词库导入 / 导出中心（JSON · CSV · Anki TSV）</span>
+        <button class="glass-btn" id="closeIoModalBtn" style="height:28px;">✕</button>
+      </div>
+
+      <div class="io-section">
+        <div class="io-section-title">📤 导出备份与互通文件</div>
+        <div class="jot-row" style="flex-wrap:wrap;">
+          <select class="glass-select" id="exportDeckSelect" style="flex:1;"></select>
+          <select class="glass-select" id="exportFormatSelect" style="width:150px;">
+            <option value="json">JSON 完整备份</option>
+            <option value="csv">CSV 表格</option>
+            <option value="anki_tsv">Anki TSV 制表符</option>
+          </select>
+          <button class="glass-btn primary" id="runExportBtn">⬇️ 立即导出</button>
+        </div>
+      </div>
+
+      <div class="io-section">
+        <div class="io-section-title">📥 导入词库（自动去重，保留已有进度）</div>
+        <div class="jot-row" style="flex-wrap:wrap;">
+          <select class="glass-select" id="importDeckSelect" style="flex:1;"></select>
+          <select class="glass-select" id="importFormatSelect" style="width:150px;">
+            <option value="csv">CSV 表格</option>
+            <option value="anki_tsv">Anki TSV 制表符</option>
+            <option value="json">JSON 完整备份</option>
+          </select>
+          <button class="glass-btn" id="pickImportFileBtn">📂 选择文件</button>
+          <input type="file" id="importFileInput" accept=".json,.csv,.tsv,.txt" style="display:none;" />
+        </div>
+        <textarea class="jot-input" id="importPayloadInput" rows="5" placeholder="粘贴 CSV / Anki TSV / JSON 内容，或点击「📂 选择文件」加载..."></textarea>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+          <label style="font-size:12px; color:var(--text-secondary); display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+            <input type="checkbox" id="importOverwriteCheck" />
+            覆盖同卡组中已存在的同名卡片内容
+          </label>
+          <button class="glass-btn primary" id="runImportBtn">✅ 执行导入</button>
+        </div>
+      </div>
+
+      <div id="ioStatusMsg" style="font-size:12px; color:var(--text-secondary); padding:9px 12px; border-radius:10px; background:rgba(255,255,255,0.04); border:1px solid var(--glass-border);">
+        支持 JSON 完整备份、RFC 4180 CSV（含逗号/引号/换行转义）及 Anki TSV 制表符双向互通。
       </div>
     </div>
   </div>
